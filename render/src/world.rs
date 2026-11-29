@@ -64,6 +64,10 @@ pub struct World {
     pub maxs: Vec3,
 }
 
+fn solid(c: [u8; 4]) -> Tex {
+    Tex { width: 4, height: 4, format: TexFormat::Rgba8, mips: vec![c.repeat(16)] }
+}
+
 fn checker() -> Tex {
     let mut px = vec![0u8; 64 * 64 * 4];
     for y in 0..64 {
@@ -136,7 +140,7 @@ fn light_range(color: Vec3, c: f32, l: f32, q: f32, radius: f32) -> f32 {
         return radius;
     }
     let i = color.max_element();
-    let thr = 0.004;
+    let thr = 0.01;
     let target = i / thr;
     let d = if q > 1e-6 {
         (-l + (l * l - 4.0 * q * (c - target)).max(0.0).sqrt()) / (2.0 * q)
@@ -149,7 +153,7 @@ fn light_range(color: Vec3, c: f32, l: f32, q: f32, radius: f32) -> f32 {
 }
 
 pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
-    let mut tc = TexCache { fs, textures: vec![checker()], by_name: HashMap::new(), missing: vec![] };
+    let mut tc = TexCache { fs, textures: vec![checker(), solid([22, 38, 40, 255])], by_name: HashMap::new(), missing: vec![] };
     let mut mat_cache: HashMap<String, (u32, u32, u32)> = HashMap::new();
 
     let mut render_models: Vec<(usize, Vec3)> = vec![(0, Vec3::ZERO)];
@@ -210,6 +214,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                 continue;
             }
             let key = *mat_cache.entry(lname.clone()).or_insert_with(|| match load_mat(fs, &lname) {
+                Some(m) if m.shader.contains("water") => (1, u32::MAX, MAT_UNLIT),
                 Some(m) => {
                     let t1 = m.basetexture.as_deref().map(|b| tc.get(b)).unwrap_or(0);
                     let t2 = m.basetexture2.as_deref().map(|b| tc.get(b)).unwrap_or(u32::MAX);
@@ -293,11 +298,10 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                         let u = dot4(&ti.tex_vecs[0], fp) / tw;
                         let vv = dot4(&ti.tex_vecs[1], fp) / th;
                         let lmuv = match lm {
-                            Some((ox, oy)) => {
-                                let s = dot4(&ti.lm_vecs[0], fp) - f.lm_mins[0] as f32;
-                                let t = dot4(&ti.lm_vecs[1], fp) - f.lm_mins[1] as f32;
-                                [ox as f32 + s + 0.5, oy as f32 + t + 0.5]
-                            }
+                            Some((ox, oy)) => [
+                                ox as f32 + tx * f.lm_size[0] as f32 + 0.5,
+                                oy as f32 + ty * f.lm_size[1] as f32 + 0.5,
+                            ],
                             None => [-1.0, -1.0],
                         };
                         vertices.push(Vertex {

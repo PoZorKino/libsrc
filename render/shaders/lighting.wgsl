@@ -1,29 +1,59 @@
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3u) {
+var<workgroup> tile_max: atomic<u32>;
+var<workgroup> tile_count: atomic<u32>;
+var<workgroup> tile_lights: array<u32, 512>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u) {
     let size = vec2u(frame.screen.xy);
-    if (id.x >= size.x || id.y >= size.y) {
+    if (li == 0u) {
+        atomicStore(&tile_max, 0u);
+        atomicStore(&tile_count, 0u);
+    }
+    workgroupBarrier();
+    let inside = id.x < size.x && id.y < size.y;
+    let px = vec2i(min(id.xy, size - 1u));
+    let d = textureLoad(gb_depth, px, 0);
+    var lin = 1e9;
+    if (d > 0.0) {
+        lin = frame.shadow_params.w / d;
+    }
+    atomicMax(&tile_max, bitcast<u32>(min(lin, 1e8)));
+    workgroupBarrier();
+    let zmax = bitcast<f32>(atomicLoad(&tile_max));
+    let t0 = vec2f(wg.xy * 16u) * frame.screen.zw * 2.0 - 1.0;
+    let t1 = vec2f(wg.xy * 16u + 16u) * frame.screen.zw * 2.0 - 1.0;
+    let nl = frame.counts.x;
+    for (var i = li; i < nl; i += 256u) {
+        if (light_in_tile(lights[i], t0, t1, zmax)) {
+            let k = atomicAdd(&tile_count, 1u);
+            if (k < 512u) {
+                tile_lights[k] = i;
+            }
+        }
+    }
+    workgroupBarrier();
+    let tn = min(atomicLoad(&tile_count), 512u);
+    if (!inside) {
         return;
     }
-    let px = vec2i(id.xy);
-    let d = textureLoad(gb_depth, px, 0);
+
     let uv = (vec2f(id.xy) + 0.5) * frame.screen.zw;
     let ndc = uv * 2.0 - 1.0;
     let mode = frame.counts.y;
     let pn0 = frame.inv_view_proj * vec4f(ndc, 1.0, 1.0);
-    let ray0 = normalize(pn0.xyz / pn0.w - frame.cam_pos.xyz);
-    let sky_t = saturate(ray0.z * 1.5);
+    let ray = normalize(pn0.xyz / pn0.w - frame.cam_pos.xyz);
+    let sky_t = saturate(ray.z * 1.5);
     var color = mix(vec3f(0.62, 0.70, 0.82), vec3f(0.22, 0.38, 0.72), sqrt(sky_t)) * frame.sky_ambient.w;
-    var lin = 1e9;
+    var tmax = 4000.0;
     if (d > 0.0) {
         let wp = frame.inv_view_proj * vec4f(ndc, d, 1.0);
         let p = wp.xyz / wp.w;
-        lin = frame.shadow_params.w / d;
+        tmax = length(p - frame.cam_pos.xyz);
         let albedo = textureLoad(gb_albedo, px, 0).rgb;
         let nf = textureLoad(gb_normal, px, 0);
         let flags = u32(nf.w + 0.5);
         var n = normalize(nf.xyz);
-        let v = normalize(frame.cam_pos.xyz - p);
-        if (dot(n, v) < 0.0) {
+        if (dot(n, -ray) < 0.0) {
             n = -n;
         }
         let lmuv = textureLoad(gb_lmuv, px, 0).xy;
@@ -42,10 +72,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             }
             var direct = vec3f(0.0);
             if (mode != 0u && mode != 3u) {
-                let noise = ign(vec2f(id.xy) + frame.vol.z * vec2f(7.13, 3.71) * 0.0);
-                let nl = frame.counts.x;
-                for (var i = 0u; i < nl; i++) {
-                    let l = lights[i];
+                let noise = ign(vec2f(id.xy));
+                for (var j = 0u; j < tn; j++) {
+                    let l = lights[tile_lights[j]];
                     let lf = light_falloff(l, p);
                     if (lf.w <= 0.0) {
                         continue;
@@ -59,21 +88,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                 }
                 direct += frame.sky_ambient.rgb * sky_visibility(p, n);
             }
-            if (mode == 6u) {
-                for (var i = 0u; i < frame.counts.x; i++) {
-                    let l = lights[i];
-                    if (l.kind == KIND_SUN && l.shadow >= 0) {
-                        let ci = sun_cascade(p);
-                        let m = shadow_mats[l.shadow + max(ci, 0)];
-                        let c = m * vec4f(p, 1.0);
-                        let suv = c.xy * 0.5 + 0.5;
-                        let res = f32(textureDimensions(shadow_2d).x);
-                        let st = textureLoad(shadow_2d, vec2i(clamp(suv * res, vec2f(0.0), vec2f(res - 1.0))), l.shadow + max(ci, 0), 0);
-                        color = vec3f(shadow_sun_soft(l, p, n, 0.5), shadow_hard(l, p), dot(n, -l.dir) * 0.5 + 0.5);
-                        if (id.x == 400u && id.y == 400u) { color = p * 0.001 + 0.5; }
-                    }
-                }
-            } else if (mode == 0u) {
+            if (mode == 0u) {
                 color = albedo * baked;
             } else if (mode == 1u) {
                 color = albedo * (direct + frame.fog_color.w);
@@ -83,6 +98,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                 color = baked;
             } else if (mode == 4u) {
                 color = direct;
+            } else if (mode == 6u) {
+                let ci = sun_cascade(p);
+                var cc = vec3f(0.3);
+                if (ci == 0) { cc = vec3f(1.0, 0.2, 0.2); }
+                if (ci == 1) { cc = vec3f(0.2, 1.0, 0.2); }
+                if (ci == 2) { cc = vec3f(0.2, 0.2, 1.0); }
+                if (ci == 3) { cc = vec3f(1.0, 1.0, 0.2); }
+                color = cc * (0.3 + 0.7 * direct.y / max(direct.y + 0.5, 0.01));
             } else {
                 color = indirect;
             }
@@ -92,15 +115,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let w = depth_slice(lin) - 0.5 / f32(textureDimensions(vol_integrated).z);
         let fv = textureSampleLevel(vol_integrated, samp_clamp, vec3f(uv, clamp(w, 0.0, 1.0)), 0.0);
         color = color * fv.a + fv.rgb;
-        let pn = frame.inv_view_proj * vec4f(ndc, 1.0, 1.0);
-        let ray = normalize(pn.xyz / pn.w - frame.cam_pos.xyz);
-        var tmax = 4000.0;
-        if (d > 0.0) {
-            let wp = frame.inv_view_proj * vec4f(ndc, d, 1.0);
-            tmax = length(wp.xyz / wp.w - frame.cam_pos.xyz);
+        if (frame.params.z > 0.0) {
+            let sn = fract(ign(vec2f(id.xy)) + frame.vol.z * 0.61803398875);
+            for (var j = 0u; j < tn; j++) {
+                let l = lights[tile_lights[j]];
+                if (l.kind != KIND_SUN) {
+                    color += scatter_light(l, frame.cam_pos.xyz, ray, tmax, sn);
+                }
+            }
         }
-        let sn = fract(ign(vec2f(id.xy)) + frame.vol.z * 0.61803398875);
-        color += scatter_local(frame.cam_pos.xyz, ray, tmax, sn);
     }
     textureStore(hdr_out, px, vec4f(color, 1.0));
 }

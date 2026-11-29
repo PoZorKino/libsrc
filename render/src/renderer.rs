@@ -1030,7 +1030,7 @@ impl Renderer {
             prev_view_proj: self.prev_view_proj,
             view,
             cam_pos: cam.pos.extend(self.frame_index as f32 * 0.016),
-            cam_fwd: cam.forward().extend(0.0),
+            cam_fwd: cam.forward().extend(1.0 / (cam.fov_y.to_radians() * 0.5).tan()),
             screen: Vec4::new(w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32),
             params: Vec4::new(p.exposure, p.indirect_scale, if p.fog { p.fog_density } else { 0.0 }, p.fog_g),
             vol: Vec4::new(
@@ -1146,7 +1146,7 @@ impl Renderer {
             }
 
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_lighting);
-            d.cmd_dispatch(cmd, w.div_ceil(8), h.div_ceil(8), 1);
+            d.cmd_dispatch(cmd, w.div_ceil(16), h.div_ceil(16), 1);
             ctx.memory_barrier(cmd);
 
             ctx.barrier(cmd, out, vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 0, 1);

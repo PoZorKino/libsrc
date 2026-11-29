@@ -342,58 +342,76 @@ fn hg(cos_t: f32, g: f32) -> f32 {
     return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cos_t, 1e-4), 1.5));
 }
 
-const SCATTER_STEPS: u32 = 32u;
-
-fn scatter_local(o: vec3f, rd: vec3f, tmax: f32, noise: f32) -> vec3f {
+fn scatter_light(l: Light, o: vec3f, rd: vec3f, tmax: f32, noise: f32) -> vec3f {
     let sigma = frame.params.z;
-    if (sigma <= 0.0) {
+    let oc = o - l.pos;
+    let b = dot(oc, rd);
+    let c = dot(oc, oc) - l.range * l.range;
+    let h2 = b * b - c;
+    if (h2 <= 0.0) {
         return vec3f(0.0);
     }
-    var sum = vec3f(0.0);
-    let n = frame.counts.x;
-    for (var i = 0u; i < n; i++) {
-        let l = lights[i];
-        if (l.kind == KIND_SUN) {
-            continue;
-        }
-        let oc = o - l.pos;
-        let b = dot(oc, rd);
-        let c = dot(oc, oc) - l.range * l.range;
-        let h2 = b * b - c;
-        if (h2 <= 0.0) {
-            continue;
-        }
-        let h = sqrt(h2);
-        let t0 = max(-b - h, 0.0);
-        let t1 = min(-b + h, tmax);
-        if (t1 <= t0) {
-            continue;
-        }
-        let delta = dot(l.pos - o, rd);
-        let dd = max(length(o + rd * delta - l.pos), 0.5);
-        let ta = atan2(t0 - delta, dd);
-        let tb = atan2(t1 - delta, dd);
-        var acc = 0.0;
-        for (var k = 0u; k < SCATTER_STEPS; k++) {
-            let u = (f32(k) + noise) / f32(SCATTER_STEPS);
-            let th = mix(ta, tb, u);
-            let tt = dd * tan(th);
-            let t = delta + tt;
-            let x = o + rd * t;
-            let lf = light_falloff(l, x);
-            if (lf.w <= 0.0) {
-                continue;
-            }
-            let vis = shadow_hard(l, x);
-            if (vis <= 0.0) {
-                continue;
-            }
-            let inv_pdf = (tb - ta) * (dd * dd + tt * tt) / dd;
-            acc += lf.w * vis * hg(dot(lf.xyz, rd), frame.params.w) * exp(-sigma * t) * inv_pdf;
-        }
-        sum += l.color * acc * sigma / f32(SCATTER_STEPS);
+    let h = sqrt(h2);
+    let t0 = max(-b - h, 0.0);
+    let t1 = min(-b + h, tmax);
+    if (t1 <= t0) {
+        return vec3f(0.0);
     }
-    return sum;
+    let delta = dot(l.pos - o, rd);
+    let dd = max(length(o + rd * delta - l.pos), 0.5);
+    let ta = atan2(t0 - delta, dd);
+    let tb = atan2(t1 - delta, dd);
+    let g = frame.params.w;
+    let hg_max = (1.0 + g) / (4.0 * PI * (1.0 - g) * (1.0 - g));
+    let fpk = 1.0 / max(l.atten.x + l.atten.y * dd + l.atten.z * dd * dd, 1e-4);
+    let est = max(l.color.x, max(l.color.y, l.color.z)) * sigma * hg_max * fpk * dd * (tb - ta);
+    if (est < 0.002) {
+        return vec3f(0.0);
+    }
+    var steps = 10u;
+    if (est > 0.05) {
+        steps = 32u;
+    }
+    var acc = 0.0;
+    for (var k = 0u; k < steps; k++) {
+        let u = (f32(k) + noise) / f32(steps);
+        let th = mix(ta, tb, u);
+        let tt = dd * tan(th);
+        let t = delta + tt;
+        let x = o + rd * t;
+        let lf = light_falloff(l, x);
+        if (lf.w <= 0.0) {
+            continue;
+        }
+        let vis = shadow_hard(l, x);
+        if (vis <= 0.0) {
+            continue;
+        }
+        let inv_pdf = (tb - ta) * (dd * dd + tt * tt) / dd;
+        acc += lf.w * vis * hg(dot(lf.xyz, rd), g) * exp(-sigma * t) * inv_pdf;
+    }
+    return l.color * acc * sigma / f32(steps);
+}
+
+fn light_in_tile(l: Light, rmin: vec2f, rmax: vec2f, zmax: f32) -> bool {
+    if (l.kind == KIND_SUN) {
+        return true;
+    }
+    let vc = (frame.view * vec4f(l.pos, 1.0)).xyz;
+    let depth = -vc.z;
+    let r = l.range;
+    if (depth + r < frame.vol.x || depth - r > zmax) {
+        return false;
+    }
+    if (depth - r <= frame.vol.x * 2.0) {
+        return true;
+    }
+    let c = frame.view_proj * vec4f(l.pos, 1.0);
+    let cn = c.xy / c.w;
+    let f = frame.cam_fwd.w;
+    let aspect = frame.screen.x / frame.screen.y;
+    let ext = vec2f(r * f / aspect, r * f) / (depth - r);
+    return all(cn + ext >= rmin) && all(cn - ext <= rmax);
 }
 
 fn sky_visibility(p: vec3f, n: vec3f) -> f32 {
