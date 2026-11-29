@@ -428,6 +428,14 @@ impl Physics {
         }
     }
 
+    pub fn ray(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        let d = to - from;
+        let len = d.length();
+        let ray = Ray::new(rv(from), rv(d / len));
+        let filter = QueryFilter::default().groups(groups(G_PLAYER, G_WORLD | G_OBJ));
+        self.pw.query_pipeline_with_filter(filter).cast_ray(&ray, len, true).map(|h| h.1)
+    }
+
     pub fn holding(&self) -> bool {
         self.held.is_some()
     }

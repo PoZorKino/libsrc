@@ -307,7 +307,37 @@ fn run_shot(a: &Args) -> Result<()> {
                 if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && tt > 0.0 && tt < best.0 {
                     best = (tt, di);
                     let vx = &w.vertices[t[0] as usize];
-                    eprintln!("hit t={:.1} draw {} tex {} tex2 {} flags {} uv {:?}", tt, di, dr.tex, dr.tex2, dr.flags, vx.uv);
+                    eprintln!("hit t={:.1} draw {} obj {} tex {} tex2 {} flags {} uv {:?}", tt, di, dr.obj, dr.tex, dr.tex2, dr.flags, vx.uv);
+                    if let Ok(lt) = std::env::var("SRCRENDER_RAYTO") {
+                        let v: Vec<f32> = lt.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                        let hp = cam.pos + dir * tt;
+                        let ph = phys::Physics::new(&w);
+                        let tgt = Vec3::new(v[0], v[1], v[2]);
+                        eprintln!("  hitpos {:?} ray to {:?} dist {:.1} -> {:?}", hp, tgt, (tgt - hp).length(), ph.ray(hp + (cam.pos - hp).normalize() * 1.0, tgt));
+                        let o = hp + (cam.pos - hp).normalize() * 1.0;
+                        let rd = (tgt - o).normalize();
+                        let maxt = (tgt - o).length();
+                        for (dj, d2) in w.draws.iter().enumerate() {
+                            for t2 in w.indices[d2.first as usize..(d2.first + d2.count) as usize].chunks(3) {
+                                let a0 = Vec3::from(w.vertices[t2[0] as usize].pos);
+                                let e1 = Vec3::from(w.vertices[t2[1] as usize].pos) - a0;
+                                let e2 = Vec3::from(w.vertices[t2[2] as usize].pos) - a0;
+                                let pv = rd.cross(e2);
+                                let det = e1.dot(pv);
+                                if det.abs() < 1e-8 {
+                                    continue;
+                                }
+                                let tv = o - a0;
+                                let u = tv.dot(pv) / det;
+                                let qv = tv.cross(e1);
+                                let vv = rd.dot(qv) / det;
+                                let t3 = e2.dot(qv) / det;
+                                if u >= 0.0 && vv >= 0.0 && u + vv <= 1.0 && t3 > 0.05 && t3 < maxt {
+                                    eprintln!("  seg hit t={:.1} draw {} obj {} tex {} flags {}", t3, dj, d2.obj, d2.tex, d2.flags);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

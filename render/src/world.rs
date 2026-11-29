@@ -959,6 +959,9 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
     let mut lights = Vec::new();
     let mut sky_ambient = Vec3::ZERO;
     for wl in &bsp.worldlights {
+        if wl.style >= 32 && wl.style < 255 && bsp.off_styles.contains(&(wl.style as u8)) {
+            continue;
+        }
         let color = Vec3::from(wl.intensity);
         let kind = match wl.kind {
             1 | 4 => LightKind::Point,

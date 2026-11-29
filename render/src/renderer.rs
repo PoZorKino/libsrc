@@ -848,14 +848,14 @@ impl Renderer {
             .draws
             .iter()
             .filter(|d| {
-                d.obj == 0 && d.flags & (crate::world::MAT_SKYBOX | crate::world::MAT_TRANSLUCENT | crate::world::MAT_ALPHATEST | crate::world::MAT_WATER) == 0
+                (d.obj == 0 || !matches!(world.objects[d.obj as usize - 1].kind, crate::world::ObjKind::Prop)) && d.flags & (crate::world::MAT_SKYBOX | crate::world::MAT_TRANSLUCENT | crate::world::MAT_ALPHATEST | crate::world::MAT_WATER) == 0
             })
             .flat_map(|d| world.indices[d.first as usize..(d.first + d.count) as usize].iter().copied())
             .collect();
         let mut occ = occ;
         let mut rt_pos: Vec<[f32; 3]> = world.vertices.iter().map(|v| v.pos).collect();
         let render_tris = occ.len() / 3;
-        for h in &world.occluders {
+        for h in world.occluders.iter().filter(|_| std::env::var("SRCRENDER_NOHULLRT").is_err()) {
             let c = h.iter().fold(Vec3::ZERO, |a, b| a + *b) / h.len() as f32;
             let pts: Vec<rapier3d::math::Vector> = h
                 .iter()

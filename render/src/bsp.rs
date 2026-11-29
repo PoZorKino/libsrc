@@ -174,6 +174,7 @@ pub struct Bsp {
     pub brushes: Vec<Brush>,
     pub brush_planes: Vec<u16>,
     pub leafbrushes: Vec<u16>,
+    pub off_styles: Vec<u8>,
     pub worldlights: Vec<WorldLight>,
     pub dispinfos: Vec<DispInfo>,
     pub dispverts: Vec<DispVert>,
@@ -312,6 +313,10 @@ impl Bsp {
         let brushes = chunks(l.get(18), 12, |c| Brush { first_side: rd_i32(c, 0), num_sides: rd_i32(c, 4), contents: rd_i32(c, 8) });
         let brush_planes = chunks(l.get(19), 8, |c| rd_u16(c, 0));
         let leafbrushes = chunks(l.get(17), 2, |c| rd_u16(c, 0));
+        let mut off_styles: Vec<u8> = Vec::new();
+        if let Ok(v) = std::env::var("SRCRENDER_OFFSTYLE") {
+            off_styles.extend(v.split(',').filter_map(|x| x.trim().parse::<u8>().ok()));
+        }
 
         let wl_lump = if hdr && !l.get(54).is_empty() { 54 } else { 15 };
         let wl_ver = l.version(wl_lump);
@@ -336,6 +341,24 @@ impl Bsp {
             owner: rd_i32(c, 84 + shift),
         });
 
+        for wl in &worldlights {
+            if wl.style < 32 || wl.style > 254 || off_styles.contains(&(wl.style as u8)) {
+                continue;
+            }
+            let hit = entities.iter().find(|e| {
+                e.get("classname").map(|c| c.starts_with("light")).unwrap_or(false)
+                    && e.get("origin").map(|o| {
+                        let v: Vec<f32> = o.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                        v.len() == 3 && (v[0] - wl.origin[0]).abs() < 2.0 && (v[1] - wl.origin[1]).abs() < 2.0 && (v[2] - wl.origin[2]).abs() < 2.0
+                    }).unwrap_or(false)
+            });
+            if let Some(e) = hit {
+                let sf = e.get("spawnflags").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+                if sf & 1 != 0 {
+                    off_styles.push(wl.style as u8);
+                }
+            }
+        }
         let dispinfos = chunks(l.get(26), 176, |c| DispInfo {
             start: rd_vec3(c, 0),
             vert_start: rd_i32(c, 12),
@@ -405,6 +428,7 @@ impl Bsp {
             brushes,
             brush_planes,
             leafbrushes,
+            off_styles,
             worldlights,
             dispinfos,
             dispverts,
@@ -446,6 +470,9 @@ impl Bsp {
         for (k, &st) in f.styles.iter().enumerate() {
             if st == 255 {
                 break;
+            }
+            if self.off_styles.contains(&st) {
+                continue;
             }
             let o = f.lightofs as usize + (k * per_style + idx) * 4;
             if o + 4 > self.lighting.len() {

@@ -1,7 +1,10 @@
 @group(0) @binding(26) var acc_l: acceleration_structure;
 
 fn contact(l: Light, p: vec3f, ng: vec3f, ld: vec3f) -> f32 {
-    return ray_vis(l, p, ng, ld, 96.0);
+    if (l.kind == KIND_SUN) {
+        return ray_vis(l, p, ng, ld, 96.0);
+    }
+    return ray_vis(l, p, ng, ld, 1e5);
 }
 
 fn ray_vis(l: Light, p: vec3f, ng: vec3f, ld: vec3f, reach: f32) -> f32 {
@@ -182,7 +185,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                     }
                     let contrib = max(l.color.x, max(l.color.y, l.color.z)) * lf.w * ndl;
                     var sh = 0.0;
-                    if (contrib < 0.002) {
+                    if (contrib < 0.0004) {
                         sh = term;
                     } else if (l.shadow < 0 || contrib < 0.03) {
                         sh = ray_vis(l, p, ng, lf.xyz, 1e5) * term;
