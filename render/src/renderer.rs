@@ -805,6 +805,14 @@ impl Renderer {
             .next()
             .unwrap_or(0.0);
         if !water_draws.is_empty() {
+            let mut zs: Vec<i32> = water_draws
+                .iter()
+                .flat_map(|d| world.indices[d.0 as usize..(d.0 + d.1) as usize].iter())
+                .map(|&i| world.vertices[i as usize].pos[2].round() as i32)
+                .collect();
+            zs.sort();
+            zs.dedup();
+            eprintln!("water heights {:?}", zs);
             eprintln!("water: {} draws, plane z {}", water_draws.len(), water_h);
         }
         unsafe {

@@ -188,8 +188,8 @@ pub fn load_world(a: &Args) -> Result<world::World> {
 
 pub fn initial_camera(a: &Args, w: &world::World) -> Camera {
     match a.cam {
-        Some(c) => Camera { pos: Vec3::new(c[0], c[1], c[2]), yaw: c[3], pitch: c[4], fov_y: 70.0 },
-        None => Camera { pos: w.spawn.0, yaw: w.spawn.1, pitch: 0.0, fov_y: 70.0 },
+        Some(c) => Camera { pos: Vec3::new(c[0], c[1], c[2]), yaw: c[3], pitch: c[4], fov_y: std::env::var("SRCRENDER_FOV").ok().and_then(|v| v.parse().ok()).unwrap_or(70.0) },
+        None => Camera { pos: w.spawn.0, yaw: w.spawn.1, pitch: 0.0, fov_y: std::env::var("SRCRENDER_FOV").ok().and_then(|v| v.parse().ok()).unwrap_or(70.0) },
     }
 }
 

@@ -45,16 +45,16 @@ fn depth_px(uv: vec2f) -> f32 {
 fn fs(i: WOut) -> @location(0) vec4f {
     let t = wpc.prm.x;
     let near = frame.shadow_params.w;
-    let n1 = textureSample(mat_tex[wpc.tex.x], samp_wrap, i.uv * 1.0 + t * vec2f(0.021, 0.013)).rg;
-    let n2 = textureSample(mat_tex[wpc.tex.x], samp_wrap, i.uv * 1.63 - t * vec2f(0.017, 0.026)).rg;
+    let n1 = textureSample(mat_tex[wpc.tex.x], samp_wrap, i.uv * 1.0 + t * vec2f(0.05, 0.03)).rg;
+    let n2 = textureSample(mat_tex[wpc.tex.x], samp_wrap, i.uv * 1.63 - t * vec2f(0.04, 0.06)).rg;
     let tn = ((to_gamma(n1) * 2.0 - 1.0) + (to_gamma(n2) * 2.0 - 1.0)) * 0.5;
-    let n = normalize(vec3f(tn * wpc.prm.y, 1.0));
+    let n = normalize(vec3f(tn * wpc.prm.y * 1.5, 1.0));
     let v = normalize(frame.cam_pos.xyz - i.wp);
 
     let suv = i.clip.xy * frame.screen.zw;
     let lin_s = near / max(i.clip.z, 1e-7);
     let fade_d = saturate(400.0 / lin_s + 0.15);
-    var ruv = suv + tn * wpc.wat.y * 0.008 * fade_d;
+    var ruv = suv + tn * wpc.wat.y * 0.02 * fade_d;
     var db = depth_px(ruv);
     var lin_b = select(1e9, near / db, db > 0.0);
     if (lin_b < lin_s) {
@@ -67,7 +67,8 @@ fn fs(i: WOut) -> @location(0) vec4f {
     let fogend = max(wpc.fog.w, 8.0);
     let ray_len = thick / max(dot(-v, frame.cam_fwd.xyz), 0.1);
     let fs = wpc.wat.x;
-    let absorb = saturate((ray_len - fs) / max(fogend - fs, 1.0));
+    let absorb = saturate(ray_len / (fogend * 0.4));
+    let fs_unused = fs;
     refr = mix(refr, wpc.fog.rgb * frame.sky_ambient.w, absorb);
 
     let r = reflect(-v, n);
@@ -77,7 +78,7 @@ fn fs(i: WOut) -> @location(0) vec4f {
     var refl = mix(sky, rs.rgb, rs.a);
     refl *= wpc.prm.z;
 
-    let f = 0.02 + 0.98 * pow(1.0 - saturate(dot(n, v)), 5.0);
+    let f = pow(1.0 - saturate(dot(n, v)), 2.5);
     var col = mix(refr, refl, f);
     if (wpc.prm.w > 0.5 && wpc.prm.w < 1.5) {
         col = refr;
