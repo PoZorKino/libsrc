@@ -287,6 +287,25 @@ fn shadow_sun_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
     if (ci < 0) {
         return 1.0;
     }
+    let s0 = shadow_sun_cascade(l, p, n, noise, ci);
+    if (ci >= 3) {
+        return s0;
+    }
+    let vz = dot(p - frame.cam_pos.xyz, frame.cam_fwd.xyz);
+    var z0 = 0.0;
+    if (ci > 0) {
+        z0 = frame.cascade_splits[ci - 1];
+    }
+    let z1 = frame.cascade_splits[ci];
+    let f = (vz - z0) / max(z1 - z0, 1e-3);
+    if (f < 0.8) {
+        return s0;
+    }
+    let s1 = shadow_sun_cascade(l, p, n, noise, ci + 1);
+    return mix(s0, s1, smoothstep(0.8, 1.0, f));
+}
+
+fn shadow_sun_cascade(l: Light, p: vec3f, n: vec3f, noise: f32, ci: i32) -> f32 {
     let layer = l.shadow + ci;
     let m = shadow_mats[layer];
     let res = f32(textureDimensions(shadow_2d).x);
