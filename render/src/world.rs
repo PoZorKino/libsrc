@@ -19,6 +19,7 @@ pub struct Vertex {
 pub const MAT_ALPHATEST: u32 = 1;
 pub const MAT_UNLIT: u32 = 2;
 pub const MAT_TRANSLUCENT: u32 = 4;
+pub const MAT_SKYBOX: u32 = 8;
 
 pub struct Draw {
     pub first: u32,
@@ -78,6 +79,7 @@ pub struct World {
     pub sun_spread: f32,
     pub sky_faces: Option<[u32; 6]>,
     pub skypaint: Option<SkyPaint>,
+    pub sky_cam: Option<(Vec3, f32)>,
     pub spawn: (Vec3, f32),
     pub mins: Vec3,
     pub maxs: Vec3,
@@ -220,7 +222,8 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         for fi in model.first_face..model.first_face + model.num_faces {
             let fi = fi as usize;
             let f = &bsp.faces[fi];
-            if f.texinfo < 0 || (mi == 0 && sky_faces.contains(&fi)) {
+            let in_skybox = mi == 0 && sky_faces.contains(&fi);
+            if f.texinfo < 0 {
                 continue;
             }
             let ti = &bsp.texinfos[f.texinfo as usize];
@@ -258,6 +261,9 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
             let mut flags = key.2;
             if ti.flags & SURF_NOLIGHT != 0 || f.lightofs < 0 {
                 flags |= MAT_UNLIT;
+            }
+            if in_skybox {
+                flags |= MAT_SKYBOX;
             }
             let key = (key.0, key.1, flags);
 
@@ -440,7 +446,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
     }
 
     let mut keys: Vec<_> = batches.keys().cloned().collect();
-    keys.sort_by_key(|k| (k.2 & MAT_TRANSLUCENT, k.0, k.1));
+    keys.sort_by_key(|k| (k.2 & MAT_SKYBOX, k.2 & MAT_TRANSLUCENT, k.0, k.1));
     let mut indices = Vec::new();
     let mut draws = Vec::new();
     for k in keys {
@@ -556,6 +562,15 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
     if skypaint.is_some() {
         eprintln!("env_skypaint found, clouds {:?}", skypaint.unwrap().stars);
     }
+    let sky_cam = bsp
+        .entities
+        .iter()
+        .find(|e| e.get("classname").map(|c| c == "sky_camera").unwrap_or(false))
+        .and_then(|e| {
+            let o = e.get("origin").and_then(|s| parse_vec3(s))?;
+            let sc = e.get("scale").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(16.0).max(1.0);
+            Some((Vec3::from(o), sc))
+        });
     let mut spawn = (Vec3::new(0.0, 0.0, 64.0), 0.0);
     for e in &bsp.entities {
         let cls = e.get("classname").map(|s| s.as_str()).unwrap_or("");
@@ -578,7 +593,12 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
 
     let mut gmin = Vec3::splat(f32::MAX);
     let mut gmax = Vec3::splat(f32::MIN);
-    for v in &vertices {
+    for v in draws
+        .iter()
+        .filter(|d| d.flags & MAT_SKYBOX == 0)
+        .flat_map(|d| indices[d.first as usize..(d.first + d.count) as usize].iter())
+        .map(|&i| &vertices[i as usize])
+    {
         gmin = gmin.min(Vec3::from(v.pos));
         gmax = gmax.max(Vec3::from(v.pos));
     }
@@ -611,6 +631,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         sun_spread,
         sky_faces,
         skypaint,
+        sky_cam,
         spawn,
         mins: if gmin.x <= gmax.x { gmin } else { Vec3::from(m0.mins) },
         maxs: if gmin.x <= gmax.x { gmax } else { Vec3::from(m0.maxs) },

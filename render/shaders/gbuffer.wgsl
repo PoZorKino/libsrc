@@ -3,6 +3,7 @@ struct GPC {
     tex2: u32,
     flags: u32,
     pad: u32,
+    vp: mat4x4f,
 }
 
 var<push_constant> gpc: GPC;
@@ -34,7 +35,7 @@ struct GOut {
 @vertex
 fn vs(v: VIn) -> VOut {
     var o: VOut;
-    o.clip = frame.view_proj * vec4f(v.pos, 1.0);
+    o.clip = gpc.vp * vec4f(v.pos, 1.0);
     o.normal = v.normal;
     o.uv = v.uv;
     o.lmuv = v.lmuv;

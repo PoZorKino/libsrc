@@ -111,6 +111,10 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
         let albedo = textureLoad(gb_albedo, px, 0).rgb;
         let nf = textureLoad(gb_normal, px, 0);
         let flags = u32(nf.w + 0.5);
+        if ((flags & 8u) != 0u) {
+            tmax = 4000.0;
+            lin = 1e9;
+        }
         var n = normalize(nf.xyz);
         if (dot(n, -ray) < 0.0) {
             n = -n;
@@ -118,6 +122,8 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
         let lmuv = textureLoad(gb_lmuv, px, 0).xy;
         if ((flags & 2u) != 0u) {
             color = albedo;
+        } else if ((flags & 8u) != 0u) {
+            color = albedo * textureSampleLevel(lm_full, samp_clamp, lmuv, 0.0).rgb;
         } else {
             var baked = vec3f(0.0);
             var indirect = vec3f(0.0);

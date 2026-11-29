@@ -196,6 +196,7 @@ pub struct Renderer {
     sky_faces: Option<[u32; 6]>,
     skypaint: Option<crate::world::SkyPaint>,
     start: std::time::Instant,
+    sky_cam: Option<(Vec3, f32)>,
 }
 
 fn spv(name: &str) -> &'static [u8] {
@@ -777,6 +778,7 @@ impl Renderer {
             sky_faces: world.sky_faces,
             skypaint: world.skypaint,
             start: std::time::Instant::now(),
+            sky_cam: world.sky_cam,
         };
         r.write_sets();
         eprintln!("renderer ready in {:.2}s", t0.elapsed().as_secs_f32());
@@ -1108,7 +1110,7 @@ impl Renderer {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.p_shadow);
                 d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(m));
                 for dr in &self.draws {
-                    if dr.2[2] & crate::world::MAT_TRANSLUCENT == 0 {
+                    if dr.2[2] & (crate::world::MAT_TRANSLUCENT | crate::world::MAT_SKYBOX) == 0 {
                         d.cmd_draw_indexed(cmd, dr.1, 1, dr.0, 0, 0);
                     }
                 }
@@ -1147,15 +1149,39 @@ impl Renderer {
             d.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 }]);
             d.cmd_set_scissor(cmd, 0, &[area]);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.p_gbuffer);
-            for dr in &self.draws {
-                d.cmd_push_constants(
-                    cmd,
-                    self.layout,
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    bytemuck::bytes_of(&dr.2),
-                );
-                d.cmd_draw_indexed(cmd, dr.1, 1, dr.0, 0, 0);
+            let sky_vp = self.sky_cam.map(|(o, sc)| {
+                let sky_cam = Camera { pos: o + cam.pos / sc, ..*cam };
+                let mut p = Mat4::perspective_infinite_reverse_rh(cam.fov_y.to_radians(), aspect, NEAR / sc);
+                p.y_axis.y *= -1.0;
+                p * sky_cam.view()
+            });
+            for pass in 0..2 {
+                let (pvp, max_d) = if pass == 0 {
+                    match sky_vp {
+                        Some(m) => (m, 1e-6f32),
+                        None => continue,
+                    }
+                } else {
+                    (vp, 1.0f32)
+                };
+                d.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: max_d }]);
+                for dr in &self.draws {
+                    let is_sky = dr.2[2] & crate::world::MAT_SKYBOX != 0;
+                    if is_sky != (pass == 0) {
+                        continue;
+                    }
+                    let mut pc = [0u8; 80];
+                    pc[..16].copy_from_slice(bytemuck::bytes_of(&dr.2));
+                    pc[16..].copy_from_slice(bytemuck::bytes_of(&pvp));
+                    d.cmd_push_constants(
+                        cmd,
+                        self.layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        &pc,
+                    );
+                    d.cmd_draw_indexed(cmd, dr.1, 1, dr.0, 0, 0);
+                }
             }
             d.cmd_end_rendering(cmd);
             for i in [&t.albedo, &t.normal, &t.lmuv] {
