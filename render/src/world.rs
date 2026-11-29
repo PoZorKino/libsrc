@@ -239,6 +239,9 @@ impl<'a> TexCache<'a> {
         let path = format!("materials/{}.vtf", key.trim_end_matches(".vtf"));
         let idx = match self.fs.read(&path).and_then(|d| vtf::load(&d).ok()) {
             Some(t) => {
+                if std::env::var("SRCRENDER_TEXLOG").is_ok() {
+                    eprintln!("tex {} {} {}x{} {:?}", self.textures.len(), key, t.width, t.height, t.format);
+                }
                 self.textures.push(t);
                 (self.textures.len() - 1) as u32
             }

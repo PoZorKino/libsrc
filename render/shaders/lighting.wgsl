@@ -1,3 +1,19 @@
+@group(0) @binding(26) var acc_l: acceleration_structure;
+
+fn contact(l: Light, p: vec3f, ng: vec3f, ld: vec3f) -> f32 {
+    var tmax = 96.0;
+    if (l.kind != KIND_SUN) {
+        tmax = min(tmax, length(l.pos - p) - 2.0);
+    }
+    if (tmax <= 0.5) {
+        return 1.0;
+    }
+    var rq: ray_query;
+    rayQueryInitialize(&rq, acc_l, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.05, tmax, p + ng * 0.75, ld));
+    rayQueryProceed(&rq);
+    return select(0.0, 1.0, rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_NONE);
+}
+
 fn wpos_at(q: vec2i, size: vec2u) -> vec4f {
     let c = clamp(q, vec2i(0), vec2i(size) - 1);
     let dd = textureLoad(gb_depth, c, 0);
@@ -36,6 +52,9 @@ fn geo_normal(px: vec2i, p: vec3f, size: vec2u, fallback: vec3f) -> vec3f {
     g = normalize(g);
     if (dot(g, fallback) < 0.0) {
         g = -g;
+    }
+    if (dot(g, fallback) < 0.9) {
+        return fallback;
     }
     return g;
 }
@@ -160,6 +179,9 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                         sh = shadow_hard(l, p + ng * 2.0) * term;
                     } else {
                         sh = shadow_soft(l, p, ng, noise) * term;
+                        if (sh > 0.0) {
+                            sh *= contact(l, p, ng, lf.xyz);
+                        }
                     }
                     direct += l.color * (lf.w * ndl * sh);
                 }
@@ -262,7 +284,10 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                         }
                         if (smw > 0.0) {
                             let lf = light_falloff(l, p);
-                            let sm = shadow_soft(l, p, ng, noise) * smoothstep(0.0, 0.08, dot(ng, lf.xyz));
+                            var sm = shadow_soft(l, p, ng, noise) * smoothstep(0.0, 0.08, dot(ng, lf.xyz));
+                            if (sm > 0.0) {
+                                sm *= contact(l, p, ng, lf.xyz);
+                            }
                             ms = mix(mm, sm, smw);
                         }
                         if (ww[j] <= 0.0 && smw <= 0.0) {

@@ -175,6 +175,11 @@ pub fn load_world(a: &Args) -> Result<world::World> {
         None => None,
     };
     let fs = fs::GameFs::new(content, bsp.pakfile.clone(), map_gma);
+    if let Ok(c) = std::env::var("SRCRENDER_RAW") {
+        if let Some(d) = fs.read(&c) {
+            std::fs::write("shots/raw.bin", d)?;
+        }
+    }
     if let Ok(c) = std::env::var("SRCRENDER_CAT") {
         for p in c.split(';') {
             eprintln!("=== {}
@@ -234,6 +239,40 @@ fn run_shot(a: &Args) -> Result<()> {
     let mut r = Renderer::new(ctx, &w, a.width, a.height, fmt)?;
     apply_moves(&mut r, &a.light_moves);
     let cam = initial_camera(a, &w);
+    if let Ok(pk) = std::env::var("SRCRENDER_PICK") {
+        let f: Vec<f32> = pk.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let aspect = a.width as f32 / a.height as f32;
+        let th = (cam.fov_y.to_radians() * 0.5).tan();
+        let nx = (f[0] / a.width as f32 * 2.0 - 1.0) * th * aspect;
+        let ny = (1.0 - f[1] / a.height as f32 * 2.0) * th;
+        let fw = cam.forward();
+        let rt = cam.right();
+        let up = rt.cross(fw);
+        let dir = (fw + rt * nx + up * ny).normalize();
+        let mut best = (f32::MAX, usize::MAX);
+        for (di, dr) in w.draws.iter().enumerate() {
+            for t in w.indices[dr.first as usize..(dr.first + dr.count) as usize].chunks(3) {
+                let p0 = Vec3::from(w.vertices[t[0] as usize].pos);
+                let e1 = Vec3::from(w.vertices[t[1] as usize].pos) - p0;
+                let e2 = Vec3::from(w.vertices[t[2] as usize].pos) - p0;
+                let pv = dir.cross(e2);
+                let det = e1.dot(pv);
+                if det.abs() < 1e-8 {
+                    continue;
+                }
+                let tv = cam.pos - p0;
+                let u = tv.dot(pv) / det;
+                let qv = tv.cross(e1);
+                let v = dir.dot(qv) / det;
+                let tt = e2.dot(qv) / det;
+                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && tt > 0.0 && tt < best.0 {
+                    best = (tt, di);
+                    let vx = &w.vertices[t[0] as usize];
+                    eprintln!("hit t={:.1} draw {} tex {} tex2 {} flags {} uv {:?}", tt, di, dr.tex, dr.tex2, dr.flags, vx.uv);
+                }
+            }
+        }
+    }
     let mut params = a.params;
     if w.sun_spread > 0.0 {
         params.sun_angle = (w.sun_spread.to_radians() * 0.5).tan();
