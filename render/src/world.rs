@@ -298,7 +298,7 @@ pub fn light_range(color: Vec3, c: f32, l: f32, q: f32, radius: f32) -> f32 {
 }
 
 pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f32) -> World {
-    let mut tc = TexCache { fs, textures: vec![checker(), solid([22, 38, 40, 255])], by_name: HashMap::new(), missing: vec![] };
+    let mut tc = TexCache { fs, textures: vec![checker(), solid([22, 38, 40, 255]), solid([200, 210, 220, 60])], by_name: HashMap::new(), missing: vec![] };
     let mut mat_cache: HashMap<String, (u32, u32, u32)> = HashMap::new();
 
     let mut render_models: Vec<(usize, Vec3)> = vec![(0, Vec3::ZERO)];
@@ -1043,9 +1043,12 @@ fn resolve_mat(fs: &GameFs, tc: &mut TexCache, lname: &str) -> Option<(u32, u32,
     if m.shader.contains("water") {
         return Some((1, u32::MAX, MAT_UNLIT));
     }
-    let t1 = m.basetexture.as_deref().map(|b| tc.get(b)).unwrap_or(0);
+    let t1 = m.basetexture.as_deref().map(|b| tc.get(b)).unwrap_or(2);
     let t2 = m.basetexture2.as_deref().map(|b| tc.get(b)).unwrap_or(u32::MAX);
     let mut flags = 0;
+    if m.basetexture.is_none() {
+        flags |= MAT_TRANSLUCENT | MAT_ALPHATEST;
+    }
     if m.alphatest {
         flags |= MAT_ALPHATEST;
     }
