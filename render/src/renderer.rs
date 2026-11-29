@@ -194,6 +194,7 @@ pub struct Renderer {
     tri_buf: Buffer,
     live2: Image,
     bounce_frames: u32,
+    live_frames: u32,
     accel: crate::rt::Accel,
     luxel_buf: Buffer,
     luxel_count: u32,
@@ -950,6 +951,7 @@ impl Renderer {
             tri_buf,
             live2,
             bounce_frames: 0,
+            live_frames: 0,
             accel,
             luxel_buf,
             luxel_count,
@@ -1468,12 +1470,17 @@ impl Renderer {
             }
 
             d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.qpool, 3);
-            if self.live_dirty && self.luxel_count > 0 && p.mode >= 8 {
+            if self.live_dirty {
+                self.live_frames = 0;
+                self.bounce_frames = 0;
+                self.live_dirty = false;
+            }
+            if self.live_frames < 96 && self.luxel_count > 0 && p.mode >= 8 {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_live);
                 let groups = self.luxel_count.div_ceil(64);
                 let gx = groups.min(65535);
                 let gy = groups.div_ceil(gx);
-                let pc = [self.luxel_count, gx * 64, std::env::var("SRCRENDER_LIVEDBG").ok().and_then(|v| v.parse().ok()).unwrap_or(32u32), self.frame_index as u32];
+                let pc = [self.luxel_count, gx * 64, self.live_frames, self.frame_index as u32];
                 d.cmd_push_constants(
                     cmd,
                     self.layout,
@@ -1483,10 +1490,9 @@ impl Renderer {
                 );
                 d.cmd_dispatch(cmd, gx, gy, 1);
                 ctx.memory_barrier(cmd);
-                self.live_dirty = false;
-                self.bounce_frames = 0;
+                self.live_frames += 1;
             }
-            if self.luxel_count > 0 && p.mode == 8 && self.bounce_frames < 64 {
+            if self.luxel_count > 0 && p.mode == 8 && self.bounce_frames < 256 {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_bounce);
                 let groups = self.luxel_count.div_ceil(64);
                 let gx = groups.min(65535);
