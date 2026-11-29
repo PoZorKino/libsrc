@@ -194,7 +194,7 @@ pub struct Renderer {
     ibuf: Buffer,
     index_count: u32,
     draws: Vec<(u32, u32, [u32; 4])>,
-    water_draws: Vec<(u32, u32, u32, [f32; 4])>,
+    water_draws: Vec<(u32, u32, u32, [f32; 4], [f32; 4])>,
     p_water: vk::Pipeline,
     p_reflect: vk::Pipeline,
     water_h: f32,
@@ -793,11 +793,11 @@ impl Renderer {
             },
         )?;
         unsafe { ctx.device.destroy_shader_module(m_r, None) };
-        let water_draws: Vec<(u32, u32, u32, [f32; 4])> = world
+        let water_draws: Vec<(u32, u32, u32, [f32; 4], [f32; 4])> = world
             .draws
             .iter()
             .filter(|d| d.flags & crate::world::MAT_WATER != 0)
-            .map(|d| (d.first, d.count, d.tex, d.fog))
+            .map(|d| (d.first, d.count, d.tex, d.fog, d.water))
             .collect();
         let water_h = water_draws
             .iter()
@@ -1420,12 +1420,13 @@ impl Renderer {
                 d.cmd_set_scissor(cmd, 0, &[area]);
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.p_water);
                 let time = self.start.elapsed().as_secs_f32();
-                for (first, count, tex, fog) in &self.water_draws {
-                    let mut pc = [0u8; 112];
+                for (first, count, tex, fog, wat) in &self.water_draws {
+                    let mut pc = [0u8; 128];
                     pc[..64].copy_from_slice(bytemuck::bytes_of(&vp));
                     pc[64..80].copy_from_slice(bytemuck::cast_slice(fog));
                     pc[80..96].copy_from_slice(bytemuck::cast_slice(&[time, 1.0f32, 1.0, std::env::var("SRCRENDER_WATERDBG").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)]));
                     pc[96..112].copy_from_slice(bytemuck::cast_slice(&[*tex, 0u32, 0, 0]));
+                    pc[112..128].copy_from_slice(bytemuck::cast_slice(wat));
                     d.cmd_push_constants(
                         cmd,
                         self.layout,

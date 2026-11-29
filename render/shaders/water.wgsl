@@ -3,6 +3,7 @@ struct WPC {
     fog: vec4f,
     prm: vec4f,
     tex: vec4u,
+    wat: vec4f,
 }
 
 var<push_constant> wpc: WPC;
@@ -47,12 +48,13 @@ fn fs(i: WOut) -> @location(0) vec4f {
     let n1 = textureSample(mat_tex[wpc.tex.x], samp_wrap, i.uv * 1.0 + t * vec2f(0.021, 0.013)).rg;
     let n2 = textureSample(mat_tex[wpc.tex.x], samp_wrap, i.uv * 1.63 - t * vec2f(0.017, 0.026)).rg;
     let tn = ((to_gamma(n1) * 2.0 - 1.0) + (to_gamma(n2) * 2.0 - 1.0)) * 0.5;
-    let n = normalize(vec3f(tn * wpc.prm.y * 0.6, 1.0));
+    let n = normalize(vec3f(tn * wpc.prm.y, 1.0));
     let v = normalize(frame.cam_pos.xyz - i.wp);
 
     let suv = i.clip.xy * frame.screen.zw;
     let lin_s = near / max(i.clip.z, 1e-7);
-    var ruv = suv + tn * 0.04 * saturate(200.0 / lin_s + 0.2);
+    let fade_d = saturate(400.0 / lin_s + 0.15);
+    var ruv = suv + tn * wpc.wat.y * 0.008 * fade_d;
     var db = depth_px(ruv);
     var lin_b = select(1e9, near / db, db > 0.0);
     if (lin_b < lin_s) {
@@ -64,18 +66,18 @@ fn fs(i: WOut) -> @location(0) vec4f {
     let thick = max(lin_b - lin_s, 0.0);
     let fogend = max(wpc.fog.w, 8.0);
     let ray_len = thick / max(dot(-v, frame.cam_fwd.xyz), 0.1);
-    let absorb = max(1.0 - exp(-ray_len / fogend * 3.5), 0.35);
-    let wcol = wpc.fog.rgb * frame.sky_ambient.w + sky_color(vec3f(0.0, 0.0, 1.0)) * frame.sky_ambient.w * 0.04;
-    refr = mix(refr * vec3f(0.7, 0.82, 0.82), wcol, absorb);
+    let fs = wpc.wat.x;
+    let absorb = saturate((ray_len - fs) / max(fogend - fs, 1.0));
+    refr = mix(refr, wpc.fog.rgb * frame.sky_ambient.w, absorb);
 
     let r = reflect(-v, n);
     let sky = sky_color(normalize(vec3f(r.xy, max(r.z, 0.12)))) * frame.sky_ambient.w;
-    let wob = tn * 0.03 * saturate(300.0 / lin_s + 0.2);
+    let wob = tn * wpc.wat.z * 0.06 * fade_d;
     let rs = textureSampleLevel(refl_tex, samp_clamp, suv + wob, 0.0);
     var refl = mix(sky, rs.rgb, rs.a);
     refl *= wpc.prm.z;
 
-    let f = 0.08 + 0.92 * pow(1.0 - saturate(dot(n, v)), 4.0);
+    let f = 0.02 + 0.98 * pow(1.0 - saturate(dot(n, v)), 5.0);
     var col = mix(refr, refl, f);
     if (wpc.prm.w > 0.5 && wpc.prm.w < 1.5) {
         col = refr;
