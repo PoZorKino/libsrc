@@ -292,13 +292,14 @@ fn gfx_pipeline(ctx: &Ctx, layout: vk::PipelineLayout, g: &Gfx) -> Result<vk::Pi
                     .name(fs.1),
             );
         }
-        let binds = [vk::VertexInputBindingDescription { binding: 0, stride: 44, input_rate: vk::VertexInputRate::VERTEX }];
+        let binds = [vk::VertexInputBindingDescription { binding: 0, stride: 52, input_rate: vk::VertexInputRate::VERTEX }];
         let attrs = [
             vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
             vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 12 },
             vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 24 },
             vk::VertexInputAttributeDescription { location: 3, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 32 },
             vk::VertexInputAttributeDescription { location: 4, binding: 0, format: vk::Format::R32_SFLOAT, offset: 40 },
+            vk::VertexInputAttributeDescription { location: 5, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 44 },
         ];
         let vi = if g.vertex {
             vk::PipelineVertexInputStateCreateInfo::default()
@@ -800,8 +801,8 @@ impl Renderer {
             .map(|t| {
                 let uv = |i: u32| {
                     let v = &world.vertices[i as usize];
-                    if v.lmuv[0] >= 0.0 && (i as usize) < world.vert_refl.len() {
-                        [v.lmuv[0], v.lmuv[1]]
+                    if v.luv[0] >= 0.0 && (i as usize) < world.vert_refl.len() {
+                        [v.luv[0], v.luv[1]]
                     } else {
                         [-1.0, -1.0]
                     }
@@ -824,11 +825,11 @@ impl Renderer {
             ctx.upload_buffer(bytemuck::cast_slice(&world.luxels), vk::BufferUsageFlags::STORAGE_BUFFER, "luxels")?
         };
         let live = ctx.image(
-            &ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.lm_size.0, world.lm_size.1, vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
+            &ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
             "live lm",
         )?;
         let live2 = ctx.image(
-            &ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.lm_size.0, world.lm_size.1, vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
+            &ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
             "live bounce",
         )?;
         ctx.one_time(|cmd| unsafe {

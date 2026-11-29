@@ -161,7 +161,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
             if (mode >= 8u) {
                 var live = baked;
                 if ((flags & 16u) == 0u && lmuv.x >= 0.0) {
-                    let lv = textureSampleLevel(live_in, samp_clamp, lmuv, 0.0);
+                    let lv = textureSampleLevel(live_in, samp_clamp, lmv.zw, 0.0);
                     live = lv.rgb;
                     if (mode == 10u) {
                         live = vec3f(1.0 - lv.a, lv.a * 0.3, 0.0) + lv.rgb * 0.5;
@@ -174,7 +174,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                     var bw = 0.0;
                     for (var by = -1; by <= 1; by++) {
                         for (var bx = -1; bx <= 1; bx++) {
-                            let q = lmuv + vec2f(f32(bx), f32(by)) * ts * 0.75;
+                            let q = lmv.zw + vec2f(f32(bx), f32(by)) * ts * 0.75;
                             let lv = textureSampleLevel(live_in, samp_clamp, q, 0.0);
                             if (lv.a <= 0.5) {
                                 continue;

@@ -44,6 +44,7 @@ pub struct Args {
     ui_shot: Option<PathBuf>,
     switch_to: Vec<String>,
     select: Option<usize>,
+    pub live_density: f32,
 }
 
 fn parse_args() -> Result<Args> {
@@ -67,6 +68,7 @@ fn parse_args() -> Result<Args> {
         ui_shot: None,
         switch_to: vec![],
         select: None,
+        live_density: 8.0,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -127,6 +129,7 @@ fn parse_args() -> Result<Args> {
             "--no-games" => a.no_games = true,
             "--list-maps" => a.list_maps = true,
             "--select" => a.select = Some(next(&mut i)?.parse()?),
+            "--live-density" => a.live_density = next(&mut i)?.parse()?,
             "--switch-to" => a.switch_to.push(next(&mut i)?),
             "--ui-shot" => a.ui_shot = Some(PathBuf::from(next(&mut i)?)),
             s if !s.starts_with("--") => a.map = PathBuf::from(s),
@@ -178,7 +181,7 @@ pub fn load_world(a: &Args) -> Result<world::World> {
 {}", p, fs.read(p).map(|d| String::from_utf8_lossy(&d).into_owned()).unwrap_or("<none>".into()));
         }
     }
-    let mut w = world::build(&bsp, &fs, ind.as_ref());
+    let mut w = world::build(&bsp, &fs, ind.as_ref(), a.live_density);
     apply_spots(&mut w, &a.spots, a.dim);
     if a.info {
         eprintln!("bounds {:?} {:?} spawn {:?}", w.mins, w.maxs, w.spawn);

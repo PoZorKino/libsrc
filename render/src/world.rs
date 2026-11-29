@@ -15,6 +15,7 @@ pub struct Vertex {
     pub uv: [f32; 2],
     pub lmuv: [f32; 2],
     pub alpha: f32,
+    pub luv: [f32; 2],
 }
 
 pub const MAT_ALPHATEST: u32 = 1;
@@ -33,16 +34,45 @@ pub struct Luxel {
     pub pad: f32,
 }
 
-fn emit_luxels(out: &mut Vec<Luxel>, ox: u32, oy: u32, w: u32, h: u32, size: f32, at: impl Fn(u32, u32) -> (Vec3, Vec3)) {
-    let grid: Vec<(Vec3, Vec3)> = (0..h).flat_map(|j| (0..w).map(move |i| (i, j))).map(|(i, j)| at(i, j)).collect();
-    for by in -1..=h as i32 {
-        for bx in -1..=w as i32 {
-            let cx = bx.clamp(0, w as i32 - 1) as u32;
-            let cy = by.clamp(0, h as i32 - 1) as u32;
-            let (p, n) = grid[(cy * w + cx) as usize];
-            let ax = (ox as i32 + bx) as u32;
-            let ay = (oy as i32 + by) as u32;
-            out.push(Luxel { pos: p.into(), xy: ax | (ay << 16), n: n.into(), pad: size });
+enum LuxKind {
+    Brush { poly: Vec<glam::Vec2>, minv: glam::Mat3, pd: f32, mins: [i32; 2], l0w: f32, l1w: f32, origin: Vec3, n: Vec3 },
+    Disp { base: u32, ns: usize, n: Vec3 },
+}
+
+struct LuxFace {
+    ox: u32,
+    oy: u32,
+    w: u32,
+    h: u32,
+    lsize: f32,
+    vstart: usize,
+    vend: usize,
+    kind: LuxKind,
+}
+
+fn lux_at(lf: &LuxFace, verts: &[Vertex], s: f32, t: f32) -> (Vec3, Vec3) {
+    let s = s.clamp(0.0, (lf.w - 1) as f32);
+    let t = t.clamp(0.0, (lf.h - 1) as f32);
+    match &lf.kind {
+        LuxKind::Brush { poly, minv, pd, mins, l0w, l1w, origin, n } => {
+            let q = polygon_clamp(poly, glam::Vec2::new(s, t));
+            let rhs = Vec3::new(q.x + mins[0] as f32 - l0w, q.y + mins[1] as f32 - l1w, *pd);
+            (*minv * rhs + *origin, *n)
+        }
+        LuxKind::Disp { base, ns, n } => {
+            let ns = *ns;
+            let gx = if lf.w > 1 { s / (lf.w - 1) as f32 } else { 0.0 } * (ns - 1) as f32;
+            let gy = if lf.h > 1 { t / (lf.h - 1) as f32 } else { 0.0 } * (ns - 1) as f32;
+            let x0 = (gx.floor() as usize).min(ns - 2);
+            let y0 = (gy.floor() as usize).min(ns - 2);
+            let fx = gx - x0 as f32;
+            let fy = gy - y0 as f32;
+            let v = |x: usize, y: usize| verts[*base as usize + y * ns + x];
+            let p = |vx: Vertex| Vec3::from(vx.pos);
+            let nr = |vx: Vertex| Vec3::from(vx.normal);
+            let pp = p(v(x0, y0)).lerp(p(v(x0 + 1, y0)), fx).lerp(p(v(x0, y0 + 1)).lerp(p(v(x0 + 1, y0 + 1)), fx), fy);
+            let nn = nr(v(x0, y0)).lerp(nr(v(x0 + 1, y0)), fx).lerp(nr(v(x0, y0 + 1)).lerp(nr(v(x0 + 1, y0 + 1)), fx), fy).normalize_or(*n);
+            (pp, nn)
         }
     }
 }
@@ -133,6 +163,7 @@ pub struct World {
     pub draws: Vec<Draw>,
     pub textures: Vec<Tex>,
     pub lm_size: (u32, u32),
+    pub live_size: (u32, u32),
     pub lm_full: Vec<f32>,
     pub lm_indirect: Option<Vec<f32>>,
     pub luxels: Vec<Luxel>,
@@ -237,7 +268,7 @@ pub fn light_range(color: Vec3, c: f32, l: f32, q: f32, radius: f32) -> f32 {
     d.clamp(64.0, 20000.0)
 }
 
-pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
+pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f32) -> World {
     let mut tc = TexCache { fs, textures: vec![checker(), solid([22, 38, 40, 255])], by_name: HashMap::new(), missing: vec![] };
     let mut mat_cache: HashMap<String, (u32, u32, u32)> = HashMap::new();
 
@@ -280,6 +311,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
     eprintln!("3d skybox faces: {}", sky_faces.len());
     let mut batches: HashMap<(u32, u32, u32), Vec<u32>> = HashMap::new();
     let mut luxels: Vec<Luxel> = Vec::new();
+    let mut lux_faces: Vec<LuxFace> = Vec::new();
     let mut vert_refl: Vec<[f32; 3]> = Vec::new();
     let mut water_fog: HashMap<u32, [f32; 12]> = HashMap::new();
     let mut vertices: Vec<Vertex> = Vec::new();
@@ -440,6 +472,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                             uv: [u, vv],
                             lmuv,
                             alpha,
+                            luv: [-1.0, -1.0],
                         });
                     }
                 }
@@ -474,48 +507,41 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                     }
                     vertices[base as usize + k].normal = nn.into();
                 }
-                if let Some((ox, oy)) = lm {
-                    let w = (f.lm_size[0] + 1) as u32;
-                    let h = (f.lm_size[1] + 1) as u32;
-                    let verts_ref = &vertices;
-                    emit_luxels(&mut luxels, ox, oy, w, h, lsize, |i, j| {
-                        let gx = if w > 1 { i as f32 / (w - 1) as f32 } else { 0.0 } * (ns - 1) as f32;
-                        let gy = if h > 1 { j as f32 / (h - 1) as f32 } else { 0.0 } * (ns - 1) as f32;
-                        let x0 = (gx.floor() as usize).min(ns - 2);
-                        let y0 = (gy.floor() as usize).min(ns - 2);
-                        let fx = gx - x0 as f32;
-                        let fy = gy - y0 as f32;
-                        let v = |x: usize, y: usize| verts_ref[base as usize + y * ns + x];
-                        let p = |vx: Vertex| Vec3::from(vx.pos);
-                        let nr = |vx: Vertex| Vec3::from(vx.normal);
-                        let pp = p(v(x0, y0)).lerp(p(v(x0 + 1, y0)), fx).lerp(p(v(x0, y0 + 1)).lerp(p(v(x0 + 1, y0 + 1)), fx), fy);
-                        let nn = nr(v(x0, y0)).lerp(nr(v(x0 + 1, y0)), fx).lerp(nr(v(x0, y0 + 1)).lerp(nr(v(x0 + 1, y0 + 1)), fx), fy).normalize_or(n);
-                        (pp, nn)
+                if let (Some((ox, oy)), false) = (lm, in_skybox) {
+                    lux_faces.push(LuxFace {
+                        ox,
+                        oy,
+                        w: (f.lm_size[0] + 1) as u32,
+                        h: (f.lm_size[1] + 1) as u32,
+                        lsize,
+                        vstart: base as usize,
+                        vend: vertices.len(),
+                        kind: LuxKind::Disp { base, ns, n },
                     });
                 }
                 batches.entry(key).or_default().extend_from_slice(&tris);
                 continue;
             }
 
-            if let Some((ox, oy)) = lm {
-                let w = (f.lm_size[0] + 1) as u32;
-                let h = (f.lm_size[1] + 1) as u32;
+            let brush_lux = lm.map(|(ox, oy)| {
                 let l0 = ti.lm_vecs[0];
                 let l1 = ti.lm_vecs[1];
                 let m = glam::Mat3::from_cols(Vec3::new(l0[0], l0[1], l0[2]), Vec3::new(l1[0], l1[1], l1[2]), n).transpose();
-                let minv = m.inverse();
-                let pd = n.dot(Vec3::from(verts[0]));
                 let poly: Vec<glam::Vec2> = verts
                     .iter()
                     .map(|v| glam::Vec2::new(dot4(&l0, *v) - f.lm_mins[0] as f32, dot4(&l1, *v) - f.lm_mins[1] as f32))
                     .collect();
-                emit_luxels(&mut luxels, ox, oy, w, h, lsize, |i, j| {
-                    let q = polygon_clamp(&poly, glam::Vec2::new(i as f32, j as f32));
-                    let rhs = Vec3::new(q.x + f.lm_mins[0] as f32 - l0[3], q.y + f.lm_mins[1] as f32 - l1[3], pd);
-                    let p = minv * rhs + origin;
-                    (p, n)
-                });
-            }
+                (ox, oy, LuxKind::Brush {
+                    poly,
+                    minv: m.inverse(),
+                    pd: n.dot(Vec3::from(verts[0])),
+                    mins: f.lm_mins,
+                    l0w: l0[3],
+                    l1w: l1[3],
+                    origin,
+                    n,
+                })
+            });
             let base = vertices.len() as u32;
             for v in &verts {
                 let u = dot4(&ti.tex_vecs[0], *v) / tw;
@@ -530,7 +556,19 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                 };
                 let p = Vec3::from(*v) + origin;
                 vert_refl.push(refl);
-                vertices.push(Vertex { pos: p.into(), normal: n.into(), uv: [u, vv], lmuv, alpha: 0.0 });
+                vertices.push(Vertex { pos: p.into(), normal: n.into(), uv: [u, vv], lmuv, alpha: 0.0, luv: [-1.0, -1.0] });
+            }
+            if let (Some((ox, oy, kind)), false) = (brush_lux, in_skybox) {
+                lux_faces.push(LuxFace {
+                    ox,
+                    oy,
+                    w: (f.lm_size[0] + 1) as u32,
+                    h: (f.lm_size[1] + 1) as u32,
+                    lsize,
+                    vstart: base as usize,
+                    vend: vertices.len(),
+                    kind,
+                });
             }
             let idx = batches.entry(key).or_default();
             for i in 1..verts.len() as u32 - 1 {
@@ -606,7 +644,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
             let p = org + rot * (v.pos * *scale);
             let n = (rot * v.normal).normalize_or(Vec3::Z);
             let c = eval_cube(&cube, n.into());
-            vertices.push(Vertex { pos: p.into(), normal: n.into(), uv: v.uv, lmuv: [c[0], c[1]], alpha: c[2] });
+            vertices.push(Vertex { pos: p.into(), normal: n.into(), uv: v.uv, lmuv: [c[0], c[1]], alpha: c[2], luv: [-1.0, -1.0] });
         }
         let fam = model.skins.get((*skin).max(0) as usize).or_else(|| model.skins.first());
         for mesh in &model.meshes {
@@ -685,6 +723,52 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         Some(v)
     });
 
+    let want = live_density.max(1.0);
+    let count = |d: f32| -> f64 {
+        lux_faces
+            .iter()
+            .map(|lf| {
+                let k = (lf.lsize / d).clamp(1.0, 4.0);
+                let lw = ((lf.w - 1) as f32 * k).ceil() as f64 + 3.0;
+                let lh = ((lf.h - 1) as f32 * k).ceil() as f64 + 3.0;
+                lw * lh
+            })
+            .sum()
+    };
+    let mut dens = want;
+    while count(dens) > 9.0e6 && dens < 64.0 {
+        dens *= 1.25;
+    }
+    let mut live_packer = Packer { width: 4096, x: 0, y: 0, row_h: 0 };
+    let mut placed: Vec<(u32, u32, u32, u32, f32)> = Vec::with_capacity(lux_faces.len());
+    for lf in &lux_faces {
+        let k = (lf.lsize / dens).clamp(1.0, 4.0);
+        let lw = ((lf.w - 1) as f32 * k).ceil() as u32 + 1;
+        let lh = ((lf.h - 1) as f32 * k).ceil() as u32 + 1;
+        let (x, y) = live_packer.place(lw + 2, lh + 2);
+        placed.push((x + 1, y + 1, lw, lh, k));
+    }
+    let live_w = live_packer.width;
+    let live_h = (live_packer.y + live_packer.row_h).max(1).next_power_of_two();
+    for (lf, &(lx, ly, lw, lh, k)) in lux_faces.iter().zip(placed.iter()) {
+        let size = lf.lsize / k;
+        for by in -1..=lh as i32 {
+            for bx in -1..=lw as i32 {
+                let cx = bx.clamp(0, lw as i32 - 1) as f32;
+                let cy = by.clamp(0, lh as i32 - 1) as f32;
+                let (p, n) = lux_at(lf, &vertices, cx / k, cy / k);
+                let ax = (lx as i32 + bx) as u32;
+                let ay = (ly as i32 + by) as u32;
+                luxels.push(Luxel { pos: p.into(), xy: ax | (ay << 16), n: n.into(), pad: size });
+            }
+        }
+        for v in vertices[lf.vstart..lf.vend].iter_mut() {
+            let s = v.lmuv[0] - lf.ox as f32 - 0.5;
+            let t = v.lmuv[1] - lf.oy as f32 - 0.5;
+            v.luv = [(lx as f32 + s * k + 0.5) / live_w as f32, (ly as f32 + t * k + 0.5) / live_h as f32];
+        }
+    }
+    eprintln!("live atlas {}x{} at {:.1} units/luxel, {} luxels", live_w, live_h, dens, luxels.len());
     for v in vertices[..brush_vert_end].iter_mut() {
         if v.lmuv[0] >= 0.0 {
             v.lmuv[0] /= lm_w as f32;
@@ -886,6 +970,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         draws,
         textures: tc.textures,
         lm_size: (lm_w, lm_h),
+        live_size: (live_w, live_h),
         lm_full,
         lm_indirect,
         luxels,

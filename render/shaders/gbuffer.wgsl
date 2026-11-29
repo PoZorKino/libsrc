@@ -15,6 +15,7 @@ struct VIn {
     @location(2) uv: vec2f,
     @location(3) lmuv: vec2f,
     @location(4) alpha: f32,
+    @location(5) luv: vec2f,
 }
 
 struct VOut {
@@ -24,6 +25,7 @@ struct VOut {
     @location(2) lmuv: vec2f,
     @location(3) alpha: f32,
     @location(4) vdepth: f32,
+    @location(5) luv: vec2f,
 }
 
 struct GOut {
@@ -41,6 +43,7 @@ fn vs(v: VIn) -> VOut {
     o.lmuv = v.lmuv;
     o.alpha = v.alpha;
     o.vdepth = o.clip.w;
+    o.luv = v.luv;
     return o;
 }
 
@@ -65,5 +68,8 @@ fn fs(i: VOut) -> GOut {
         fogf = saturate((i.vdepth - frame.sky_fog.x) / max(frame.sky_fog.y - frame.sky_fog.x, 1.0)) * frame.sky_fog.z;
     }
     o.lmuv = vec4f(i.lmuv, i.alpha, fogf);
+    if ((gpc.flags & 24u) == 0u) {
+        o.lmuv = vec4f(i.lmuv, i.luv);
+    }
     return o;
 }
