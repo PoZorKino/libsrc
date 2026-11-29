@@ -1,5 +1,7 @@
+mod app;
 mod bsp;
 mod fs;
+mod ui;
 mod gma;
 mod mdl;
 mod renderer;
@@ -14,18 +16,13 @@ use anyhow::{anyhow, Result};
 use ash::vk;
 use glam::Vec3;
 use gpu_allocator::MemoryLocation;
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use renderer::{Camera, Params, Renderer};
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
-use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::event_loop::{ControlFlow, EventLoop};
 
-struct Args {
+#[derive(Clone)]
+pub struct Args {
     map: PathBuf,
     game: PathBuf,
     indirect: Option<PathBuf>,
@@ -42,6 +39,8 @@ struct Args {
     info: bool,
     no_games: bool,
     list_maps: bool,
+    ui_shot: Option<PathBuf>,
+    switch_to: Vec<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -62,6 +61,8 @@ fn parse_args() -> Result<Args> {
         info: false,
         no_games: false,
         list_maps: false,
+        ui_shot: None,
+        switch_to: vec![],
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -121,6 +122,8 @@ fn parse_args() -> Result<Args> {
             "--info" => a.info = true,
             "--no-games" => a.no_games = true,
             "--list-maps" => a.list_maps = true,
+            "--switch-to" => a.switch_to.push(next(&mut i)?),
+            "--ui-shot" => a.ui_shot = Some(PathBuf::from(next(&mut i)?)),
             s if !s.starts_with("--") => a.map = PathBuf::from(s),
             s => return Err(anyhow!("unknown arg {}", s)),
         }
@@ -129,7 +132,7 @@ fn parse_args() -> Result<Args> {
     Ok(a)
 }
 
-fn load_world(a: &Args) -> Result<world::World> {
+pub fn load_world(a: &Args) -> Result<world::World> {
     let t = Instant::now();
     let content = fs::Content::scan(&a.game, !a.no_games);
     if a.list_maps {
@@ -173,7 +176,7 @@ fn load_world(a: &Args) -> Result<world::World> {
     Ok(w)
 }
 
-fn initial_camera(a: &Args, w: &world::World) -> Camera {
+pub fn initial_camera(a: &Args, w: &world::World) -> Camera {
     match a.cam {
         Some(c) => Camera { pos: Vec3::new(c[0], c[1], c[2]), yaw: c[3], pitch: c[4], fov_y: 70.0 },
         None => Camera { pos: w.spawn.0, yaw: w.spawn.1, pitch: 0.0, fov_y: 70.0 },
@@ -201,7 +204,7 @@ fn apply_spots(w: &mut world::World, spots: &[[f32; 7]], dim: f32) {
     }
 }
 
-fn apply_moves(r: &mut Renderer, moves: &[(usize, [f32; 3])]) {
+pub fn apply_moves(r: &mut Renderer, moves: &[(usize, [f32; 3])]) {
     for &(i, p) in moves {
         if i < r.lights.len() {
             r.lights[i].pos = Vec3::from(p);
@@ -243,7 +246,7 @@ fn run_shot(a: &Args) -> Result<()> {
                 r.dirty[i] = true;
             }
         }
-        r.render(&cam, &params, out.image, out.view, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+        r.render(&cam, &params, out.image, out.view, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, None, None)?;
         unsafe {
             let d = &r.ctx.device;
             d.reset_fences(&[r.fence])?;
@@ -312,7 +315,7 @@ fn save_png(r: &Renderer, out: &vkctx::Image, width: u32, height: u32, path: &st
     Ok(())
 }
 
-struct Swap {
+pub struct Swap {
     surface: vk::SurfaceKHR,
     swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
@@ -323,10 +326,10 @@ struct Swap {
     next: usize,
 }
 
-const SWAP_FMT: vk::Format = vk::Format::B8G8R8A8_SRGB;
+pub const SWAP_FMT: vk::Format = vk::Format::B8G8R8A8_SRGB;
 
 impl Swap {
-    fn create(ctx: &vkctx::Ctx, surface: vk::SurfaceKHR, w: u32, h: u32, old: vk::SwapchainKHR) -> Result<Swap> {
+    pub fn create(ctx: &vkctx::Ctx, surface: vk::SurfaceKHR, w: u32, h: u32, old: vk::SwapchainKHR) -> Result<Swap> {
         unsafe {
             let si = ctx.surface_i.as_ref().unwrap();
             let sd = ctx.swap_d.as_ref().unwrap();
@@ -354,7 +357,7 @@ impl Swap {
                     .image_color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR)
                     .image_extent(extent)
                     .image_array_layers(1)
-                    .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                    .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
                     .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .pre_transform(caps.current_transform)
                     .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
@@ -390,7 +393,7 @@ impl Swap {
         }
     }
 
-    fn destroy(&mut self, ctx: &vkctx::Ctx) {
+    pub fn destroy(&mut self, ctx: &vkctx::Ctx) {
         unsafe {
             for v in self.views.drain(..) {
                 ctx.device.destroy_image_view(v, None);
@@ -403,301 +406,6 @@ impl Swap {
     }
 }
 
-struct App {
-    args: Args,
-    world: Option<world::World>,
-    window: Option<Window>,
-    renderer: Option<Renderer>,
-    swap: Option<Swap>,
-    cam: Camera,
-    params: Params,
-    keys: HashSet<KeyCode>,
-    look: bool,
-    last: Instant,
-    fps_t: Instant,
-    fps_n: u32,
-    selected: usize,
-    needs_resize: bool,
-}
-
-impl App {
-    fn title(&self, fps: f32) -> String {
-        let modes = ["baked", "dynamic+ambient", "dynamic+indirect", "lightmap only", "direct only", "indirect only"];
-        let r = self.renderer.as_ref().unwrap();
-        format!(
-            "srcrender | {:.0} fps | mode {} {} | fog {} {:.4} | shadows {} | exp {:.2} | light {}/{} | pos {:.0} {:.0} {:.0} yaw {:.0} pitch {:.0}",
-            fps,
-            self.params.mode,
-            modes.get(self.params.mode as usize).unwrap_or(&"?"),
-            if self.params.fog { "on" } else { "off" },
-            self.params.fog_density,
-            if self.params.shadows { "on" } else { "off" },
-            self.params.exposure,
-            self.selected,
-            r.light_count(),
-            self.cam.pos.x,
-            self.cam.pos.y,
-            self.cam.pos.z,
-            self.cam.yaw,
-            self.cam.pitch
-        )
-    }
-
-    fn key_down(&mut self, k: KeyCode) {
-        let r = self.renderer.as_mut().unwrap();
-        let n = r.light_count();
-        match k {
-            KeyCode::Digit1 => self.params.mode = 0,
-            KeyCode::Digit2 => self.params.mode = 1,
-            KeyCode::Digit3 => self.params.mode = 2,
-            KeyCode::Digit4 => self.params.mode = 3,
-            KeyCode::Digit5 => self.params.mode = 4,
-            KeyCode::Digit6 => self.params.mode = 5,
-            KeyCode::KeyF => self.params.fog = !self.params.fog,
-            KeyCode::KeyT => self.params.shadows = !self.params.shadows,
-            KeyCode::KeyY => self.params.aces = !self.params.aces,
-            KeyCode::BracketRight => self.params.fog_density *= 1.25,
-            KeyCode::BracketLeft => self.params.fog_density /= 1.25,
-            KeyCode::Equal => self.params.exposure *= 1.15,
-            KeyCode::Minus => self.params.exposure /= 1.15,
-            KeyCode::Period => self.params.light_size *= 1.25,
-            KeyCode::Comma => self.params.light_size /= 1.25,
-            KeyCode::Tab if n > 0 => self.selected = (self.selected + 1) % n,
-            KeyCode::KeyG if n > 0 => {
-                let i = self.selected;
-                r.lights[i].pos = self.cam.pos + self.cam.forward() * 16.0;
-                r.dirty[i] = true;
-            }
-            KeyCode::KeyH if n > 0 => {
-                let i = self.selected;
-                r.lights[i].dir = self.cam.forward();
-                r.dirty[i] = true;
-            }
-            KeyCode::KeyP => eprintln!(
-                "--cam \"{:.1},{:.1},{:.1},{:.1},{:.1}\"",
-                self.cam.pos.x, self.cam.pos.y, self.cam.pos.z, self.cam.yaw, self.cam.pitch
-            ),
-            _ => {}
-        }
-    }
-
-    fn update(&mut self, dt: f32) {
-        let fwd = self.cam.forward();
-        let right = self.cam.right();
-        let mut speed = 400.0;
-        if self.keys.contains(&KeyCode::ShiftLeft) {
-            speed *= 4.0;
-        }
-        if self.keys.contains(&KeyCode::ControlLeft) {
-            speed *= 0.25;
-        }
-        let mut mv = Vec3::ZERO;
-        let k = |c| self.keys.contains(&c);
-        if k(KeyCode::KeyW) {
-            mv += fwd;
-        }
-        if k(KeyCode::KeyS) {
-            mv -= fwd;
-        }
-        if k(KeyCode::KeyD) {
-            mv += right;
-        }
-        if k(KeyCode::KeyA) {
-            mv -= right;
-        }
-        if k(KeyCode::KeyE) || k(KeyCode::Space) {
-            mv += Vec3::Z;
-        }
-        if k(KeyCode::KeyQ) {
-            mv -= Vec3::Z;
-        }
-        self.cam.pos += mv * speed * dt;
-
-        let r = self.renderer.as_mut().unwrap();
-        if r.light_count() > 0 {
-            let mut lm = Vec3::ZERO;
-            if k(KeyCode::ArrowUp) {
-                lm += Vec3::new(fwd.x, fwd.y, 0.0).normalize_or_zero();
-            }
-            if k(KeyCode::ArrowDown) {
-                lm -= Vec3::new(fwd.x, fwd.y, 0.0).normalize_or_zero();
-            }
-            if k(KeyCode::ArrowRight) {
-                lm += right;
-            }
-            if k(KeyCode::ArrowLeft) {
-                lm -= right;
-            }
-            if k(KeyCode::PageUp) {
-                lm += Vec3::Z;
-            }
-            if k(KeyCode::PageDown) {
-                lm -= Vec3::Z;
-            }
-            if lm != Vec3::ZERO {
-                let i = self.selected;
-                r.lights[i].pos += lm * 200.0 * dt;
-                r.dirty[i] = true;
-            }
-        }
-    }
-
-    fn frame(&mut self) -> Result<()> {
-        let now = Instant::now();
-        let dt = (now - self.last).as_secs_f32().min(0.1);
-        self.last = now;
-        self.update(dt);
-        let r = self.renderer.as_mut().unwrap();
-        let window = self.window.as_ref().unwrap();
-        let size = window.inner_size();
-        if size.width == 0 || size.height == 0 {
-            return Ok(());
-        }
-        unsafe {
-            r.ctx.device.wait_for_fences(&[r.fence], true, u64::MAX)?;
-        }
-        if self.needs_resize {
-            unsafe { r.ctx.device.device_wait_idle()? };
-            let old = self.swap.take().unwrap();
-            let mut ns = Swap::create(&r.ctx, old.surface, size.width, size.height, old.swapchain)?;
-            let mut old = old;
-            old.destroy(&r.ctx);
-            std::mem::swap(&mut ns.next, &mut 0);
-            r.resize(ns.extent.width, ns.extent.height)?;
-            self.swap = Some(ns);
-            self.needs_resize = false;
-        }
-        let swap = self.swap.as_mut().unwrap();
-        let sd = r.ctx.swap_d.as_ref().unwrap().clone();
-        let acq = swap.acquire[swap.next];
-        swap.next = (swap.next + 1) % swap.acquire.len();
-        let idx = match unsafe { sd.acquire_next_image(swap.swapchain, u64::MAX, acq, vk::Fence::null()) } {
-            Ok((i, sub)) => {
-                if sub {
-                    self.needs_resize = true;
-                }
-                i as usize
-            }
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.needs_resize = true;
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-        };
-        r.render(&self.cam, &self.params, swap.images[idx], swap.views[idx], vk::ImageLayout::PRESENT_SRC_KHR)?;
-        unsafe {
-            let d = &r.ctx.device;
-            d.reset_fences(&[r.fence])?;
-            let waits = [acq];
-            let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-            let sigs = [swap.done[idx]];
-            let cmds = [r.cmd];
-            d.queue_submit(
-                r.ctx.queue,
-                &[vk::SubmitInfo::default()
-                    .wait_semaphores(&waits)
-                    .wait_dst_stage_mask(&stages)
-                    .command_buffers(&cmds)
-                    .signal_semaphores(&sigs)],
-                r.fence,
-            )?;
-            let scs = [swap.swapchain];
-            let ids = [idx as u32];
-            match sd.queue_present(r.ctx.queue, &vk::PresentInfoKHR::default().wait_semaphores(&sigs).swapchains(&scs).image_indices(&ids)) {
-                Ok(false) => {}
-                Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.needs_resize = true,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        self.fps_n += 1;
-        let el = self.fps_t.elapsed().as_secs_f32();
-        if el > 0.5 {
-            let t = self.title(self.fps_n as f32 / el);
-            self.window.as_ref().unwrap().set_title(&t);
-            self.fps_n = 0;
-            self.fps_t = Instant::now();
-        }
-        Ok(())
-    }
-}
-
-impl ApplicationHandler for App {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-        let window = el
-            .create_window(
-                Window::default_attributes()
-                    .with_title("srcrender")
-                    .with_inner_size(winit::dpi::PhysicalSize::new(self.args.width, self.args.height)),
-            )
-            .unwrap();
-        let dh = window.display_handle().unwrap().as_raw();
-        let wh = window.window_handle().unwrap().as_raw();
-        let ctx = vkctx::Ctx::new(Some(dh)).unwrap();
-        let surface = unsafe { ash_window::create_surface(&ctx.entry, &ctx.instance, dh, wh, None).unwrap() };
-        let size = window.inner_size();
-        let swap = Swap::create(&ctx, surface, size.width, size.height, vk::SwapchainKHR::null()).unwrap();
-        let world = self.world.take().unwrap();
-        let mut r = Renderer::new(ctx, &world, swap.extent.width, swap.extent.height, SWAP_FMT).unwrap();
-        apply_moves(&mut r, &self.args.light_moves);
-        self.renderer = Some(r);
-        self.swap = Some(swap);
-        self.window = Some(window);
-    }
-
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
-        match ev {
-            WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::Resized(_) => self.needs_resize = true,
-            WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(c) = event.physical_key {
-                    if event.state == ElementState::Pressed {
-                        if c == KeyCode::Escape {
-                            el.exit();
-                            return;
-                        }
-                        if !event.repeat {
-                            self.key_down(c);
-                        }
-                        self.keys.insert(c);
-                    } else {
-                        self.keys.remove(&c);
-                    }
-                }
-            }
-            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
-                self.look = state == ElementState::Pressed;
-                let w = self.window.as_ref().unwrap();
-                if self.look {
-                    let _ = w.set_cursor_grab(CursorGrabMode::Confined).or_else(|_| w.set_cursor_grab(CursorGrabMode::Locked));
-                    w.set_cursor_visible(false);
-                } else {
-                    let _ = w.set_cursor_grab(CursorGrabMode::None);
-                    w.set_cursor_visible(true);
-                }
-            }
-            WindowEvent::RedrawRequested => {
-                if let Err(e) = self.frame() {
-                    eprintln!("frame error: {e:?}");
-                    el.exit();
-                }
-                self.window.as_ref().unwrap().request_redraw();
-            }
-            _ => {}
-        }
-    }
-
-    fn device_event(&mut self, _el: &ActiveEventLoop, _id: winit::event::DeviceId, ev: DeviceEvent) {
-        if let DeviceEvent::MouseMotion { delta } = ev {
-            if self.look {
-                self.cam.yaw -= delta.0 as f32 * 0.12;
-                self.cam.pitch = (self.cam.pitch - delta.1 as f32 * 0.12).clamp(-89.0, 89.0);
-            }
-        }
-    }
-}
 
 fn main() -> Result<()> {
     let args = parse_args()?;
@@ -710,31 +418,11 @@ fn main() -> Result<()> {
     if world.sun_spread > 0.0 {
         params.sun_angle = (world.sun_spread.to_radians() * 0.5).tan();
     }
+    let maps = app::all_maps(&args.game);
     let el = EventLoop::new()?;
     el.set_control_flow(ControlFlow::Poll);
-    let mut app = App {
-        args,
-        world: Some(world),
-        window: None,
-        renderer: None,
-        swap: None,
-        cam,
-        params,
-        keys: HashSet::new(),
-        look: false,
-        last: Instant::now(),
-        fps_t: Instant::now(),
-        fps_n: 0,
-        selected: 0,
-        needs_resize: false,
-    };
+    let mut app = app::App::new(args, world, cam, params, maps);
     el.run_app(&mut app)?;
-    if let Some(r) = app.renderer.take() {
-        if let Some(mut s) = app.swap.take() {
-            unsafe { r.ctx.device.device_wait_idle().ok() };
-            s.destroy(&r.ctx);
-        }
-        r.destroy();
-    }
+    app.shutdown();
     Ok(())
 }

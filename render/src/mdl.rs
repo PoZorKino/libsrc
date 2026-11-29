@@ -223,7 +223,7 @@ pub fn load(fs: &GameFs, path: &str) -> Option<Model> {
                     }
                     Some(rd_u16(&vtx, o) as usize)
                 };
-                let mut push_tri = |a: usize, b: usize, c: usize, idx: &mut Vec<u32>| {
+                let push_tri = |a: usize, b: usize, c: usize, idx: &mut Vec<u32>| {
                     if let (Some(a), Some(b), Some(c)) = (vid(a), vid(b), vid(c)) {
                         idx.extend_from_slice(&[a, b, c]);
                     }

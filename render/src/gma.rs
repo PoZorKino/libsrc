@@ -109,10 +109,15 @@ pub fn unpack_bin(bin: &Path) -> Result<PathBuf> {
     if out.exists() {
         return Ok(out);
     }
+    let bad = out.with_extension("bad");
+    if bad.exists() {
+        bail!("{:?} is not a compressed gma", bin);
+    }
     let mut r = BufReader::new(File::open(bin)?);
     let mut data = Vec::new();
     lzma_rs::lzma_decompress(&mut r, &mut data).map_err(|e| anyhow::anyhow!("lzma {:?}: {:?}", bin, e))?;
     if data.len() < 4 || &data[0..4] != b"GMAD" {
+        std::fs::write(&bad, b"")?;
         bail!("{:?} is not a compressed gma", bin);
     }
     let tmp = out.with_extension("part");

@@ -127,7 +127,8 @@ impl Content {
             .filter(|b| {
                 let id = b.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let stem = b.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                !gma::cache_dir().join(format!("{}_{}.gma", id, stem)).exists()
+                let c = gma::cache_dir().join(format!("{}_{}.gma", id, stem));
+                !c.exists() && !c.with_extension("bad").exists()
             })
             .collect();
         if !fresh.is_empty() {
@@ -136,7 +137,7 @@ impl Content {
         for b in &bins {
             match gma::unpack_bin(b) {
                 Ok(p) => gma_paths.push(p),
-                Err(e) => eprintln!("skip {:?}: {}", b, e),
+                Err(_) => {}
             }
         }
         let mut workshop = Vec::new();

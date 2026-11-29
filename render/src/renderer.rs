@@ -197,6 +197,7 @@ pub struct Renderer {
     skypaint: Option<crate::world::SkyPaint>,
     start: std::time::Instant,
     sky_cam: Option<(Vec3, f32)>,
+    pub capture_ui: bool,
 }
 
 fn spv(name: &str) -> &'static [u8] {
@@ -779,6 +780,7 @@ impl Renderer {
             skypaint: world.skypaint,
             start: std::time::Instant::now(),
             sky_cam: world.sky_cam,
+            capture_ui: false,
         };
         r.write_sets();
         eprintln!("renderer ready in {:.2}s", t0.elapsed().as_secs_f32());
@@ -936,7 +938,16 @@ impl Renderer {
         (mats, splits)
     }
 
-    pub fn render(&mut self, cam: &Camera, p: &Params, out: vk::Image, out_view: vk::ImageView, final_layout: vk::ImageLayout) -> Result<()> {
+    pub fn render(
+        &mut self,
+        cam: &Camera,
+        p: &Params,
+        out: vk::Image,
+        out_view: vk::ImageView,
+        final_layout: vk::ImageLayout,
+        capture: Option<vk::Buffer>,
+        ui: Option<&mut dyn FnMut(vk::CommandBuffer, u32, u32)>,
+    ) -> Result<()> {
         let ctx = &self.ctx;
         let d = &ctx.device;
         let (w, h) = (self.targets.w, self.targets.h);
@@ -1212,6 +1223,66 @@ impl Renderer {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.p_tonemap);
             d.cmd_draw(cmd, 3, 1, 0, 0);
             d.cmd_end_rendering(cmd);
+            if !self.capture_ui {
+            if let Some(buf) = capture {
+                    ctx.barrier(cmd, out, vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 0, 1);
+                    d.cmd_copy_image_to_buffer(
+                        cmd,
+                        out,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        buf,
+                        &[vk::BufferImageCopy {
+                            buffer_offset: 0,
+                            buffer_row_length: 0,
+                            buffer_image_height: 0,
+                            image_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            },
+                            image_offset: vk::Offset3D::default(),
+                            image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
+                        }],
+                    );
+                    ctx.barrier(cmd, out, vk::ImageAspectFlags::COLOR, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 0, 1);
+                }
+            }
+            if let Some(f) = ui {
+                let ua = [vk::RenderingAttachmentInfo::default()
+                    .image_view(out_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)];
+                d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&ua));
+                f(cmd, w, h);
+                d.cmd_end_rendering(cmd);
+            }
+            if self.capture_ui {
+            if let Some(buf) = capture {
+                    ctx.barrier(cmd, out, vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 0, 1);
+                    d.cmd_copy_image_to_buffer(
+                        cmd,
+                        out,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        buf,
+                        &[vk::BufferImageCopy {
+                            buffer_offset: 0,
+                            buffer_row_length: 0,
+                            buffer_image_height: 0,
+                            image_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            },
+                            image_offset: vk::Offset3D::default(),
+                            image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
+                        }],
+                    );
+                    ctx.barrier(cmd, out, vk::ImageAspectFlags::COLOR, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 0, 1);
+                }
+            }
             ctx.barrier(cmd, out, vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, final_layout, 0, 1);
             d.end_command_buffer(cmd)?;
         }
@@ -1285,10 +1356,44 @@ impl Renderer {
         }
     }
 
-    pub fn destroy(self) {
+    pub fn set_layouts(&self) -> [vk::DescriptorSetLayout; 2] {
+        self.set_layouts
+    }
+
+    pub fn into_ctx(self) -> Ctx {
+        let ctx = self.ctx;
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let d = &ctx.device;
+            let _ = d.device_wait_idle();
+            for p in [self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_tonemap] {
+                d.destroy_pipeline(p, None);
+            }
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_pool(self.pool, None);
+            for l in self.set_layouts {
+                d.destroy_descriptor_set_layout(l, None);
+            }
+            for s in self.samplers {
+                d.destroy_sampler(s, None);
+            }
+            for v in self.shadow2d_views.iter().chain(self.cube_views.iter()) {
+                d.destroy_image_view(*v, None);
+            }
+            d.destroy_fence(self.fence, None);
+            d.free_command_buffers(ctx.pool, &[self.cmd]);
         }
-        let _ = (self.set_layouts, self.pool);
+        let t = self.targets;
+        let [v0, v1] = self.vols;
+        for img in self
+            .textures
+            .into_iter()
+            .chain([self.lm_full, self.lm_ind, self.shadow2d, self.cube, v0, v1, self.integrated, t.albedo, t.normal, t.lmuv, t.depth, t.hdr])
+        {
+            ctx.destroy_image(img);
+        }
+        for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf] {
+            ctx.destroy_buffer(b);
+        }
+        ctx
     }
 }
