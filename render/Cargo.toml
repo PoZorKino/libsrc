@@ -16,6 +16,7 @@ anyhow = "1"
 lzma-rs = "0.3"
 egui = { version = "0.31", features = ["bytemuck"] }
 egui-winit = "0.31"
+rapier3d = "0.36.1"
 
 [build-dependencies]
 naga = { version = "25", features = ["wgsl-in", "spv-out"] }

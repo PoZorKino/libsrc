@@ -683,7 +683,11 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
             let mut cds: Vec<String> = model.cdpaths.iter().map(|c| c.to_lowercase().replace('\\', "/")).collect();
             cds.push(String::new());
             for cd in &cds {
-                let full = format!("{}{}", cd, tname).trim_start_matches('/').to_string();
+                let mut full = format!("{}/{}", cd, tname);
+                while full.contains("//") {
+                    full = full.replace("//", "/");
+                }
+                let full = full.trim_start_matches('/').to_string();
                 if let Some(k) = mat_cache.get(&full) {
                     found = Some(*k);
                     break;
@@ -693,6 +697,9 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
                     found = Some(k);
                     break;
                 }
+            }
+            if found.is_none() {
+                prop_missing.push(format!("mat:{} cd {:?}", tname, model.cdpaths));
             }
             let (t1, t2, mut flags) = found.unwrap_or((0, u32::MAX, 0));
             if flags & MAT_UNLIT == 0 {
@@ -964,6 +971,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
         origin: [0.0; 3],
         first_face: 0,
         num_faces: 0,
+        headnode: 0,
     });
 
     let mut gmin = Vec3::splat(f32::MAX);

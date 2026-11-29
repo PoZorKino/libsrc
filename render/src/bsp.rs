@@ -69,6 +69,14 @@ pub struct Model {
     pub origin: [f32; 3],
     pub first_face: i32,
     pub num_faces: i32,
+    pub headnode: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Brush {
+    pub first_side: i32,
+    pub num_sides: i32,
+    pub contents: i32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -121,6 +129,7 @@ pub struct Node {
 
 #[derive(Clone, Debug)]
 pub struct StaticProp {
+    pub solid: u8,
     pub model: String,
     pub origin: [f32; 3],
     pub angles: [f32; 3],
@@ -138,6 +147,8 @@ pub struct Leaf {
     pub area: i16,
     pub first_face: u16,
     pub num_faces: u16,
+    pub first_brush: u16,
+    pub num_brushes: u16,
 }
 
 pub struct Bsp {
@@ -160,6 +171,9 @@ pub struct Bsp {
     pub lighting: Vec<u8>,
     pub hdr: bool,
     pub models: Vec<Model>,
+    pub brushes: Vec<Brush>,
+    pub brush_planes: Vec<u16>,
+    pub leafbrushes: Vec<u16>,
     pub worldlights: Vec<WorldLight>,
     pub dispinfos: Vec<DispInfo>,
     pub dispverts: Vec<DispVert>,
@@ -293,7 +307,11 @@ impl Bsp {
             origin: rd_vec3(c, 24),
             first_face: rd_i32(c, 40),
             num_faces: rd_i32(c, 44),
+            headnode: rd_i32(c, 36),
         });
+        let brushes = chunks(l.get(18), 12, |c| Brush { first_side: rd_i32(c, 0), num_sides: rd_i32(c, 4), contents: rd_i32(c, 8) });
+        let brush_planes = chunks(l.get(19), 8, |c| rd_u16(c, 0));
+        let leafbrushes = chunks(l.get(17), 2, |c| rd_u16(c, 0));
 
         let wl_lump = if hdr && !l.get(54).is_empty() { 54 } else { 15 };
         let wl_ver = l.version(wl_lump);
@@ -355,6 +373,8 @@ impl Bsp {
             area: rd_i16(c, 6) & 0x1ff,
             first_face: rd_u16(c, 20),
             num_faces: rd_u16(c, 22),
+            first_brush: rd_u16(c, 24),
+            num_brushes: rd_u16(c, 26),
         });
         let leaffaces = chunks(l.get(16), 2, |c| rd_u16(c, 0));
         let static_props = parse_sprp(data, l.get(35));
@@ -382,6 +402,9 @@ impl Bsp {
             lighting,
             hdr,
             models,
+            brushes,
+            brush_planes,
+            leafbrushes,
             worldlights,
             dispinfos,
             dispverts,
@@ -583,6 +606,7 @@ fn parse_sprp(file: &[u8], gl: &[u8]) -> Vec<StaticProp> {
             let lighting_origin = if stride >= 56 && pflags & 2 != 0 { Some(rd_vec3(c, 44)) } else { None };
             let scale = if version >= 11 && stride >= 80 { rd_f32(c, 76) } else { 1.0 };
             out.push(StaticProp {
+                solid: c[30],
                 model: names.get(ty).cloned().unwrap_or_default(),
                 origin: rd_vec3(c, 0),
                 angles: rd_vec3(c, 12),
@@ -596,6 +620,64 @@ fn parse_sprp(file: &[u8], gl: &[u8]) -> Vec<StaticProp> {
 }
 
 impl Bsp {
+    pub fn model_brushes(&self, mi: usize) -> Vec<usize> {
+        let Some(m) = self.models.get(mi) else { return vec![] };
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![m.headnode];
+        while let Some(n) = stack.pop() {
+            if n < 0 {
+                let Some(leaf) = self.leafs.get((-1 - n) as usize) else { continue };
+                for k in 0..leaf.num_brushes as usize {
+                    if let Some(&b) = self.leafbrushes.get(leaf.first_brush as usize + k) {
+                        seen.insert(b as usize);
+                    }
+                }
+            } else if let Some(node) = self.nodes.get(n as usize) {
+                stack.push(node.children[0]);
+                stack.push(node.children[1]);
+            }
+        }
+        let mut v: Vec<usize> = seen.into_iter().collect();
+        v.sort();
+        v
+    }
+
+    pub fn brush_hull(&self, bi: usize) -> Vec<[f32; 3]> {
+        let Some(b) = self.brushes.get(bi) else { return vec![] };
+        let planes: Vec<([f32; 3], f32)> = (0..b.num_sides.max(0) as usize)
+            .filter_map(|k| self.brush_planes.get(b.first_side as usize + k))
+            .filter_map(|&pi| self.planes.get(pi as usize))
+            .map(|p| (p.normal, p.dist))
+            .collect();
+        let dot = |a: [f32; 3], b: [f32; 3]| (a[0] as f64) * (b[0] as f64) + (a[1] as f64) * (b[1] as f64) + (a[2] as f64) * (b[2] as f64);
+        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let mut pts: Vec<[f32; 3]> = Vec::new();
+        let n = planes.len();
+        for i in 0..n {
+            for j in i + 1..n {
+                let c12 = cross(planes[i].0, planes[j].0);
+                for k in j + 1..n {
+                    let det = dot(planes[k].0, c12);
+                    if det.abs() < 1e-6 {
+                        continue;
+                    }
+                    let c23 = cross(planes[j].0, planes[k].0);
+                    let c31 = cross(planes[k].0, planes[i].0);
+                    let (d1, d2, d3) = (planes[i].1 as f64, planes[j].1 as f64, planes[k].1 as f64);
+                    let p = [
+                        ((d1 * c23[0] as f64 + d2 * c31[0] as f64 + d3 * c12[0] as f64) / det) as f32,
+                        ((d1 * c23[1] as f64 + d2 * c31[1] as f64 + d3 * c12[1] as f64) / det) as f32,
+                        ((d1 * c23[2] as f64 + d2 * c31[2] as f64 + d3 * c12[2] as f64) / det) as f32,
+                    ];
+                    if planes.iter().all(|(nn, d)| dot(*nn, p) - (*d as f64) <= 0.05) && !pts.iter().any(|q| (q[0] - p[0]).abs() + (q[1] - p[1]).abs() + (q[2] - p[2]).abs() < 0.01) {
+                        pts.push(p);
+                    }
+                }
+            }
+        }
+        pts
+    }
+
     pub fn skybox_area(&self) -> i16 {
         let Some(cam) = self.entities.iter().find(|e| e.get("classname").map(|c| c == "sky_camera").unwrap_or(false)) else {
             return -1;
