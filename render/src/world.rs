@@ -59,6 +59,7 @@ pub struct World {
     pub lm_indirect: Option<Vec<f32>>,
     pub lights: Vec<Light>,
     pub sky_ambient: Vec3,
+    pub sun_spread: f32,
     pub spawn: (Vec3, f32),
     pub mins: Vec3,
     pub maxs: Vec3,
@@ -472,6 +473,12 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         });
     }
 
+    let sun_spread = bsp
+        .entities
+        .iter()
+        .find(|e| e.get("classname").map(|c| c == "light_environment").unwrap_or(false))
+        .and_then(|e| e.get("SunSpreadAngle").and_then(|v| v.trim().parse::<f32>().ok()))
+        .unwrap_or(0.0);
     let mut spawn = (Vec3::new(0.0, 0.0, 64.0), 0.0);
     for e in &bsp.entities {
         let cls = e.get("classname").map(|s| s.as_str()).unwrap_or("");
@@ -524,6 +531,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         lm_indirect,
         lights,
         sky_ambient,
+        sun_spread,
         spawn,
         mins: if gmin.x <= gmax.x { gmin } else { Vec3::from(m0.mins) },
         maxs: if gmin.x <= gmax.x { gmax } else { Vec3::from(m0.maxs) },

@@ -260,7 +260,7 @@ fn shadow_sun_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
     let range = 1.0 / row_len(m, 2);
     let uv_per_world = m00 * 0.5;
     let ang = frame.shadow_params.y;
-    let search = clamp(ang * 300.0 * uv_per_world, 1.5 / res, 0.02);
+    let search = clamp(ang * 800.0 * uv_per_world, 2.0 / res, 48.0 / res);
     var blockers = 0.0;
     var db_sum = 0.0;
     for (var i = 0; i < 16; i++) {
@@ -276,7 +276,7 @@ fn shadow_sun_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
         return 1.0;
     }
     let dist = (c.z - db_sum / blockers) * range;
-    let radius = clamp(dist * ang * uv_per_world, 1.0 / res, 0.02);
+    let radius = clamp(dist * ang * uv_per_world, 1.0 / res, 48.0 / res);
     var sum = 0.0;
     for (var i = 0; i < 16; i++) {
         let o = rot2(POISSON[i], noise * 6.2831853 + 1.7) * radius;
@@ -414,7 +414,7 @@ fn light_in_tile(l: Light, rmin: vec2f, rmax: vec2f, zmax: f32) -> bool {
     return all(cn + ext >= rmin) && all(cn - ext <= rmax);
 }
 
-fn sky_visibility(p: vec3f, n: vec3f) -> f32 {
+fn sky_visibility(p: vec3f, n: vec3f, noise: f32) -> f32 {
     let cnt = i32(frame.fog_height.w);
     if (cnt == 0 || (frame.counts.w & 2u) == 0u) {
         return max(n.z * 0.5 + 0.5, 0.0);
@@ -432,12 +432,18 @@ fn sky_visibility(p: vec3f, n: vec3f) -> f32 {
             continue;
         }
         let tw = 2.0 / (row_len(m, 0) * res);
-        let pb = p + n * tw * 1.5 + d * tw;
+        let pb = p + n * tw * 2.0 + d * tw * 2.0;
         let c = m * vec4f(pb, 1.0);
         let uv = c.xy * 0.5 + 0.5;
         var v = 1.0;
         if (all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0)) && c.z <= 1.0) {
-            v = textureSampleCompareLevel(shadow_2d, samp_cmp, uv, base + i, c.z);
+            v = 0.0;
+            for (var k = 0; k < 3; k++) {
+                let a = (noise + f32(k) / 3.0 + f32(i) * 0.37) * 6.2831853;
+                let o = vec2f(cos(a), sin(a)) * (5.0 / res);
+                v += textureSampleCompareLevel(shadow_2d, samp_cmp, uv + o, base + i, c.z);
+            }
+            v /= 3.0;
         }
         num += w * v;
     }

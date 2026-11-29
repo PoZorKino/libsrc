@@ -13,7 +13,7 @@ const SHADOW_RES: u32 = 2048;
 const MAX_SPOTS: usize = 24;
 const MAX_CUBES: usize = 128;
 const CASCADES: usize = 4;
-const SKY_DIRS: u32 = 16;
+const SKY_DIRS: u32 = 24;
 const VOL_DIMS: [u32; 3] = [240, 136, 160];
 
 const COLOR_FMT_ALBEDO: vk::Format = vk::Format::R8G8B8A8_SRGB;

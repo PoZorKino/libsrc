@@ -194,6 +194,10 @@ fn run_shot(a: &Args) -> Result<()> {
     let mut r = Renderer::new(ctx, &w, a.width, a.height, fmt)?;
     apply_moves(&mut r, &a.light_moves);
     let cam = initial_camera(a, &w);
+    let mut params = a.params;
+    if w.sun_spread > 0.0 {
+        params.sun_angle = (w.sun_spread.to_radians() * 0.5).tan();
+    }
     let out = r.ctx.image(
         &vkctx::ImageDesc::d2(
             fmt,
@@ -216,7 +220,7 @@ fn run_shot(a: &Args) -> Result<()> {
                 r.dirty[i] = true;
             }
         }
-        r.render(&cam, &a.params, out.image, out.view, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+        r.render(&cam, &params, out.image, out.view, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
         unsafe {
             let d = &r.ctx.device;
             d.reset_fences(&[r.fence])?;
@@ -679,7 +683,10 @@ fn main() -> Result<()> {
     }
     let world = load_world(&args)?;
     let cam = initial_camera(&args, &world);
-    let params = args.params;
+    let mut params = args.params;
+    if world.sun_spread > 0.0 {
+        params.sun_angle = (world.sun_spread.to_radians() * 0.5).tan();
+    }
     let el = EventLoop::new()?;
     el.set_control_flow(ControlFlow::Poll);
     let mut app = App {

@@ -86,7 +86,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                     let sh = shadow_soft(l, p, n, noise);
                     direct += l.color * (lf.w * ndl * sh);
                 }
-                direct += frame.sky_ambient.rgb * sky_visibility(p, n);
+                direct += frame.sky_ambient.rgb * sky_visibility(p, n, noise);
             }
             if (mode == 0u) {
                 color = albedo * baked;
