@@ -74,6 +74,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let w = depth_slice(lin) - 0.5 / f32(textureDimensions(vol_integrated).z);
         let fv = textureSampleLevel(vol_integrated, samp_clamp, vec3f(uv, clamp(w, 0.0, 1.0)), 0.0);
         color = color * fv.a + fv.rgb;
+        let pn = frame.inv_view_proj * vec4f(ndc, 1.0, 1.0);
+        let ray = normalize(pn.xyz / pn.w - frame.cam_pos.xyz);
+        var tmax = 4000.0;
+        if (d > 0.0) {
+            let wp = frame.inv_view_proj * vec4f(ndc, d, 1.0);
+            tmax = length(wp.xyz / wp.w - frame.cam_pos.xyz);
+        }
+        let sn = fract(ign(vec2f(id.xy)) + frame.vol.z * 0.61803398875);
+        color += scatter_local(frame.cam_pos.xyz, ray, tmax, sn);
     }
     textureStore(hdr_out, px, vec4f(color, 1.0));
 }

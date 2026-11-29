@@ -14,7 +14,7 @@ const CUBE_RES: u32 = 1024;
 const MAX_SPOTS: usize = 24;
 const MAX_CUBES: usize = 24;
 const CASCADES: usize = 4;
-const VOL_DIMS: [u32; 3] = [160, 90, 128];
+const VOL_DIMS: [u32; 3] = [240, 136, 160];
 
 const COLOR_FMT_ALBEDO: vk::Format = vk::Format::R8G8B8A8_SRGB;
 const COLOR_FMT_NORMAL: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
@@ -990,7 +990,7 @@ impl Renderer {
                 NEAR,
                 3000.0,
                 (self.frame_index % 1024) as f32,
-                if self.frame_index == 0 { 1.0 } else { 0.08 },
+                if self.frame_index == 0 { 1.0 } else { 0.15 },
             ),
             counts: [self.lights.len() as u32, p.mode, 0, flags],
             cascade_splits: Vec4::from(splits),

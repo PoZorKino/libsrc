@@ -1,8 +1,3 @@
-fn hg(cos_t: f32, g: f32) -> f32 {
-    let g2 = g * g;
-    return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cos_t, 1e-4), 1.5));
-}
-
 @compute @workgroup_size(4, 4, 4)
 fn inject(@builtin(global_invocation_id) id: vec3u) {
     let dims = textureDimensions(vol_inject_out);
@@ -12,7 +7,9 @@ fn inject(@builtin(global_invocation_id) id: vec3u) {
     let j = fract(ign(vec2f(id.xy) + vec2f(f32(id.z) * 5.588, f32(id.z) * 2.31)) + frame.vol.z * 0.61803398875);
     let s = (f32(id.z) + j) / f32(dims.z);
     let depth = slice_depth(s);
-    let uv = (vec2f(id.xy) + 0.5) / vec2f(dims.xy);
+    let jx = fract(frame.vol.z * 0.7548776662 + ign(vec2f(id.yz) * 1.37)) - 0.5;
+    let jy = fract(frame.vol.z * 0.5698402910 + ign(vec2f(id.zx) * 2.11)) - 0.5;
+    let uv = (vec2f(id.xy) + 0.5 + vec2f(jx, jy) * 0.9) / vec2f(dims.xy);
     let pn = frame.inv_view_proj * vec4f(uv * 2.0 - 1.0, 1.0, 1.0);
     let ray = normalize(pn.xyz / pn.w - frame.cam_pos.xyz);
     let p = frame.cam_pos.xyz + ray * (depth / max(dot(ray, frame.cam_fwd.xyz), 0.05));
@@ -22,6 +19,9 @@ fn inject(@builtin(global_invocation_id) id: vec3u) {
     let n = frame.counts.x;
     for (var i = 0u; i < n; i++) {
         let l = lights[i];
+        if (l.kind != KIND_SUN) {
+            continue;
+        }
         let lf = light_falloff(l, p);
         if (lf.w <= 0.0) {
             continue;

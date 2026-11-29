@@ -35,6 +35,8 @@ struct Args {
     params: Params,
     light_moves: Vec<(usize, [f32; 3])>,
     spots: Vec<[f32; 7]>,
+    dim: f32,
+    sweep: Option<[f32; 7]>,
     info: bool,
 }
 
@@ -51,6 +53,8 @@ fn parse_args() -> Result<Args> {
         params: Params::default(),
         light_moves: vec![],
         spots: vec![],
+        dim: 1.0,
+        sweep: None,
         info: false,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
@@ -96,6 +100,13 @@ fn parse_args() -> Result<Args> {
                     a.spots.push([f[0], f[1], f[2], f[3], f[4], f[5], f.get(6).copied().unwrap_or(1.0)]);
                 }
             }
+            "--sweep" => {
+                let f = floats(&next(&mut i)?);
+                if f.len() >= 7 {
+                    a.sweep = Some([f[0], f[1], f[2], f[3], f[4], f[5], f[6]]);
+                }
+            }
+            "--dim" => a.dim = next(&mut i)?.parse()?,
             "--info" => a.info = true,
             s if !s.starts_with("--") => a.map = PathBuf::from(s),
             s => return Err(anyhow!("unknown arg {}", s)),
@@ -129,7 +140,7 @@ fn load_world(a: &Args) -> Result<world::World> {
     };
     let fs = fs::GameFs::new(&a.game, bsp.pakfile.clone());
     let mut w = world::build(&bsp, &fs, ind.as_ref());
-    apply_spots(&mut w, &a.spots);
+    apply_spots(&mut w, &a.spots, a.dim);
     if a.info {
         eprintln!("bounds {:?} {:?} spawn {:?}", w.mins, w.maxs, w.spawn);
     }
@@ -144,7 +155,12 @@ fn initial_camera(a: &Args, w: &world::World) -> Camera {
     }
 }
 
-fn apply_spots(w: &mut world::World, spots: &[[f32; 7]]) {
+fn apply_spots(w: &mut world::World, spots: &[[f32; 7]], dim: f32) {
+    for (i, l) in w.lights.iter_mut().enumerate() {
+        if !spots.iter().any(|s| s[0] as usize == i) {
+            l.color *= dim;
+        }
+    }
     for s in spots {
         let i = s[0] as usize;
         if i < w.lights.len() {
@@ -186,7 +202,18 @@ fn run_shot(a: &Args) -> Result<()> {
         "shot",
     )?;
     let t = Instant::now();
-    for _ in 0..a.frames {
+    let warm = if a.sweep.is_some() { 24 } else { 0 };
+    for f in 0..a.frames + warm {
+        if let Some(sw) = a.sweep {
+            let i = sw[0] as usize;
+            let k = (f.saturating_sub(warm) as f32 / (a.frames - 1).max(1) as f32).min(1.0);
+            let p0 = Vec3::new(sw[1], sw[2], sw[3]);
+            let p1 = Vec3::new(sw[4], sw[5], sw[6]);
+            if i < r.lights.len() {
+                r.lights[i].pos = p0.lerp(p1, k);
+                r.dirty[i] = true;
+            }
+        }
         r.render(&cam, &a.params, out.image, out.view, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
         unsafe {
             let d = &r.ctx.device;
@@ -195,9 +222,28 @@ fn run_shot(a: &Args) -> Result<()> {
             d.queue_submit(r.ctx.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], r.fence)?;
             d.wait_for_fences(&[r.fence], true, u64::MAX)?;
         }
+        if a.sweep.is_some() && f >= warm {
+            let step = f - warm;
+            let every = (a.frames / 4).max(1);
+            if step % every == every - 1 {
+                let p = a.shot.as_ref().unwrap();
+                let stem = p.file_stem().unwrap().to_string_lossy().to_string();
+                let path = p.with_file_name(format!("{}_{}.png", stem, step / every));
+                save_png(&r, &out, a.width, a.height, &path)?;
+            }
+        }
     }
-    eprintln!("{} frames in {:.1} ms/frame", a.frames, t.elapsed().as_secs_f32() * 1000.0 / a.frames as f32);
-    let size = (a.width * a.height * 4) as u64;
+    eprintln!("{} frames in {:.2} ms/frame", a.frames + warm, t.elapsed().as_secs_f32() * 1000.0 / (a.frames + warm) as f32);
+    if a.sweep.is_some() {
+        return Ok(());
+    }
+    save_png(&r, &out, a.width, a.height, a.shot.as_ref().unwrap())
+}
+
+fn save_png(r: &Renderer, out: &vkctx::Image, width: u32, height: u32, path: &std::path::Path) -> Result<()> {
+    let a_width = width;
+    let a_height = height;
+    let size = (a_width * a_height * 4) as u64;
     let buf = r.ctx.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuToCpu, "readback")?;
     r.ctx.one_time(|cmd| unsafe {
         r.ctx.device.cmd_copy_image_to_buffer(
@@ -216,17 +262,17 @@ fn run_shot(a: &Args) -> Result<()> {
                     layer_count: 1,
                 },
                 image_offset: vk::Offset3D::default(),
-                image_extent: vk::Extent3D { width: a.width, height: a.height, depth: 1 },
+                image_extent: vk::Extent3D { width: a_width, height: a_height, depth: 1 },
             }],
         );
     })?;
     let px = unsafe { std::slice::from_raw_parts(buf.ptr(), size as usize) }.to_vec();
-    let path = a.shot.as_ref().unwrap();
+    r.ctx.destroy_buffer(buf);
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).ok();
     }
     let f = std::fs::File::create(path)?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), a.width, a.height);
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), a_width, a_height);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header()?.write_image_data(&px)?;

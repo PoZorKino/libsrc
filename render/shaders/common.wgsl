@@ -330,3 +330,62 @@ fn slice_depth(s: f32) -> f32 {
 fn depth_slice(d: f32) -> f32 {
     return log(max(d, frame.vol.x) / frame.vol.x) / log(frame.vol.y / frame.vol.x);
 }
+
+fn hg(cos_t: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cos_t, 1e-4), 1.5));
+}
+
+const SCATTER_STEPS: u32 = 32u;
+
+fn scatter_local(o: vec3f, rd: vec3f, tmax: f32, noise: f32) -> vec3f {
+    let sigma = frame.params.z;
+    if (sigma <= 0.0) {
+        return vec3f(0.0);
+    }
+    var sum = vec3f(0.0);
+    let n = frame.counts.x;
+    for (var i = 0u; i < n; i++) {
+        let l = lights[i];
+        if (l.kind == KIND_SUN) {
+            continue;
+        }
+        let oc = o - l.pos;
+        let b = dot(oc, rd);
+        let c = dot(oc, oc) - l.range * l.range;
+        let h2 = b * b - c;
+        if (h2 <= 0.0) {
+            continue;
+        }
+        let h = sqrt(h2);
+        let t0 = max(-b - h, 0.0);
+        let t1 = min(-b + h, tmax);
+        if (t1 <= t0) {
+            continue;
+        }
+        let delta = dot(l.pos - o, rd);
+        let dd = max(length(o + rd * delta - l.pos), 0.5);
+        let ta = atan2(t0 - delta, dd);
+        let tb = atan2(t1 - delta, dd);
+        var acc = 0.0;
+        for (var k = 0u; k < SCATTER_STEPS; k++) {
+            let u = (f32(k) + noise) / f32(SCATTER_STEPS);
+            let th = mix(ta, tb, u);
+            let tt = dd * tan(th);
+            let t = delta + tt;
+            let x = o + rd * t;
+            let lf = light_falloff(l, x);
+            if (lf.w <= 0.0) {
+                continue;
+            }
+            let vis = shadow_hard(l, x);
+            if (vis <= 0.0) {
+                continue;
+            }
+            let inv_pdf = (tb - ta) * (dd * dd + tt * tt) / dd;
+            acc += lf.w * vis * hg(dot(lf.xyz, rd), frame.params.w) * exp(-sigma * t) * inv_pdf;
+        }
+        sum += l.color * acc * sigma / f32(SCATTER_STEPS);
+    }
+    return sum;
+}
