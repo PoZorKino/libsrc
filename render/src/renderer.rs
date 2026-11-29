@@ -189,6 +189,12 @@ pub struct Renderer {
     p_integrate: vk::Pipeline,
     p_lighting: vk::Pipeline,
     p_scatter: vk::Pipeline,
+    p_live: vk::Pipeline,
+    accel: crate::rt::Accel,
+    luxel_buf: Buffer,
+    luxel_count: u32,
+    live: Image,
+    live_dirty: bool,
     p_tonemap: vk::Pipeline,
     vbuf: Buffer,
     ibuf: Buffer,
@@ -249,6 +255,7 @@ fn spv(name: &str) -> &'static [u8] {
         "lighting" => include_bytes!(concat!(env!("OUT_DIR"), "/lighting.spv")),
         "tonemap" => include_bytes!(concat!(env!("OUT_DIR"), "/tonemap.spv")),
         "water" => include_bytes!(concat!(env!("OUT_DIR"), "/water.spv")),
+        "live" => include_bytes!(concat!(env!("OUT_DIR"), "/live.spv")),
         "reflect" => include_bytes!(concat!(env!("OUT_DIR"), "/reflect.spv")),
         _ => unreachable!(),
     }
@@ -637,6 +644,10 @@ impl Renderer {
             T::SAMPLED_IMAGE,
             T::SAMPLED_IMAGE,
             T::SAMPLED_IMAGE,
+            T::ACCELERATION_STRUCTURE_KHR,
+            T::STORAGE_BUFFER,
+            T::STORAGE_IMAGE,
+            T::SAMPLED_IMAGE,
         ];
         let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let (set_layouts, layout, pool, sets0, set1) = unsafe {
@@ -678,6 +689,7 @@ impl Renderer {
                 vk::DescriptorPoolSize { ty: T::SAMPLED_IMAGE, descriptor_count: 64 + ntex },
                 vk::DescriptorPoolSize { ty: T::SAMPLER, descriptor_count: 16 },
                 vk::DescriptorPoolSize { ty: T::STORAGE_IMAGE, descriptor_count: 16 },
+                vk::DescriptorPoolSize { ty: T::ACCELERATION_STRUCTURE_KHR, descriptor_count: 4 },
             ];
             let pool = ctx
                 .device
@@ -761,6 +773,40 @@ impl Renderer {
         let p_integrate = compute_pipeline(&ctx, layout, m_v, c"integrate")?;
         let p_lighting = compute_pipeline(&ctx, layout, m_l, c"main")?;
         let p_scatter = compute_pipeline(&ctx, layout, m_l, c"scatter")?;
+        let m_live = ctx.shader(spv("live"))?;
+        let p_live = compute_pipeline(&ctx, layout, m_live, c"direct")?;
+        unsafe { ctx.device.destroy_shader_module(m_live, None) };
+        let occ: Vec<u32> = world
+            .draws
+            .iter()
+            .filter(|d| {
+                d.flags & (crate::world::MAT_SKYBOX | crate::world::MAT_TRANSLUCENT | crate::world::MAT_ALPHATEST | crate::world::MAT_WATER) == 0
+            })
+            .flat_map(|d| world.indices[d.first as usize..(d.first + d.count) as usize].iter().copied())
+            .collect();
+        let rt_pos: Vec<[f32; 3]> = world.vertices.iter().map(|v| v.pos).collect();
+        let accel = crate::rt::Accel::new(&ctx, &rt_pos, &occ)?;
+        let luxel_count = world.luxels.len() as u32;
+        let luxel_buf = if world.luxels.is_empty() {
+            ctx.buffer(32, vk::BufferUsageFlags::STORAGE_BUFFER, MemoryLocation::GpuOnly, "luxels")?
+        } else {
+            ctx.upload_buffer(bytemuck::cast_slice(&world.luxels), vk::BufferUsageFlags::STORAGE_BUFFER, "luxels")?
+        };
+        let live = ctx.image(
+            &ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.lm_size.0, world.lm_size.1, vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
+            "live lm",
+        )?;
+        ctx.one_time(|cmd| unsafe {
+            ctx.img_barrier(cmd, &live, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+            ctx.device.cmd_clear_color_image(
+                cmd,
+                live.image,
+                vk::ImageLayout::GENERAL,
+                &vk::ClearColorValue { float32: [0.0; 4] },
+                &[vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }],
+            );
+        })?;
+        eprintln!("live vrad: {} luxels", luxel_count);
         let m_w = ctx.shader(spv("water"))?;
         let p_water = gfx_pipeline(
             &ctx,
@@ -857,6 +903,12 @@ impl Renderer {
             p_integrate,
             p_lighting,
             p_scatter,
+            p_live,
+            accel,
+            luxel_buf,
+            luxel_count,
+            live,
+            live_dirty: true,
             p_water,
             p_reflect,
             water_h,
@@ -947,11 +999,14 @@ impl Renderer {
                 (23, vk::DescriptorType::SAMPLED_IMAGE, img(t.scatter.view, g)),
                 (24, vk::DescriptorType::SAMPLED_IMAGE, img(t.hdr_copy.view, g)),
                 (25, vk::DescriptorType::SAMPLED_IMAGE, img(t.refl.view, g)),
+                (28, vk::DescriptorType::STORAGE_IMAGE, img(self.live.view, g)),
+                (29, vk::DescriptorType::SAMPLED_IMAGE, img(self.live.view, g)),
             ];
             let buf_infos = [
                 (0, vk::DescriptorType::UNIFORM_BUFFER, self.frame_buf.buf),
                 (1, vk::DescriptorType::STORAGE_BUFFER, self.light_buf.buf),
                 (2, vk::DescriptorType::STORAGE_BUFFER, self.mat_buf.buf),
+                (27, vk::DescriptorType::STORAGE_BUFFER, self.luxel_buf.buf),
             ];
             let bi: Vec<[vk::DescriptorBufferInfo; 1]> = buf_infos
                 .iter()
@@ -977,6 +1032,15 @@ impl Renderer {
                         .image_info(&ii[k]),
                 );
             }
+            let tl = [self.accel.tlas];
+            let mut asw = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tl);
+            let mut aw = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(26)
+                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                .push_next(&mut asw);
+            aw.descriptor_count = 1;
+            writes.push(aw);
             unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
         }
     }
@@ -1156,6 +1220,9 @@ impl Renderer {
             }
         }
         self.sky_dirty = false;
+        if self.dirty.iter().any(|d| *d) {
+            self.live_dirty = true;
+        }
         for dflag in self.dirty.iter_mut() {
             *dflag = false;
         }
@@ -1352,6 +1419,23 @@ impl Renderer {
             }
 
             d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.qpool, 3);
+            if self.live_dirty && self.luxel_count > 0 && p.mode >= 8 {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_live);
+                let groups = self.luxel_count.div_ceil(64);
+                let gx = groups.min(65535);
+                let gy = groups.div_ceil(gx);
+                let pc = [self.luxel_count, gx * 64, std::env::var("SRCRENDER_LIVEDBG").ok().and_then(|v| v.parse().ok()).unwrap_or(32u32), self.frame_index as u32];
+                d.cmd_push_constants(
+                    cmd,
+                    self.layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::cast_slice(&pc),
+                );
+                d.cmd_dispatch(cmd, gx, gy, 1);
+                ctx.memory_barrier(cmd);
+                self.live_dirty = false;
+            }
             if p.fog && p.fog_density > 0.0 {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_scatter);
                 d.cmd_dispatch(cmd, (w / 2).max(1).div_ceil(16), (h / 2).max(1).div_ceil(16), 1);
@@ -1693,7 +1777,7 @@ impl Renderer {
         unsafe {
             let d = &ctx.device;
             let _ = d.device_wait_idle();
-            for p in [self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_tonemap] {
+            for p in [self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap] {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
@@ -1719,7 +1803,9 @@ impl Renderer {
         {
             ctx.destroy_image(img);
         }
-        for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf] {
+        self.accel.destroy(&ctx);
+        ctx.destroy_image(self.live);
+        for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf] {
             ctx.destroy_buffer(b);
         }
         ctx

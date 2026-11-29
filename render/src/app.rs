@@ -33,7 +33,16 @@ pub fn all_maps(game: &std::path::Path) -> Vec<String> {
     out
 }
 
-const MODES: [&str; 6] = ["baked (gmod)", "dynamic + ambient", "dynamic + bounce", "lightmap only", "direct only", "bounce only"];
+const MODES: [(&str, u32); 8] = [
+    ("baked (gmod)", 0),
+    ("dynamic + ambient", 1),
+    ("dynamic + bounce", 2),
+    ("lightmap only", 3),
+    ("direct only", 4),
+    ("bounce only", 5),
+    ("live vrad", 8),
+    ("live vrad direct only", 9),
+];
 
 pub struct App {
     pub args: Args,
@@ -174,8 +183,8 @@ impl App {
                     ui.label(format!("{} maps", self.maps.len()));
                 });
                 egui::CollapsingHeader::new("lighting").default_open(true).show(ui, |ui| {
-                    for (i, m) in MODES.iter().enumerate() {
-                        ui.radio_value(&mut self.params.mode, i as u32, format!("{}  [{}]", m, i + 1));
+                    for (i, (m, v)) in MODES.iter().enumerate() {
+                        ui.radio_value(&mut self.params.mode, *v, format!("{}  [{}]", m, i + 1));
                     }
                     ui.add(egui::Slider::new(&mut self.params.exposure, 0.05..=10.0).logarithmic(true).text("exposure"));
                     ui.checkbox(&mut self.params.aces, "aces tonemap  [Y]");
@@ -252,6 +261,8 @@ impl App {
             KeyCode::Digit4 => self.params.mode = 3,
             KeyCode::Digit5 => self.params.mode = 4,
             KeyCode::Digit6 => self.params.mode = 5,
+            KeyCode::Digit7 => self.params.mode = 8,
+            KeyCode::Digit8 => self.params.mode = 9,
             KeyCode::KeyF => self.params.fog = !self.params.fog,
             KeyCode::KeyT => self.params.shadows = !self.params.shadows,
             KeyCode::KeyY => self.params.aces = !self.params.aces,

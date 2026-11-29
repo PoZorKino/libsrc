@@ -18,6 +18,7 @@ pub struct Ctx {
     pub pool: vk::CommandPool,
     pub surface_i: Option<ash::khr::surface::Instance>,
     pub swap_d: Option<ash::khr::swapchain::Device>,
+    pub accel: Option<ash::khr::acceleration_structure::Device>,
     pub props: vk::PhysicalDeviceProperties,
 }
 
@@ -135,6 +136,15 @@ impl Ctx {
             if display.is_some() {
                 dev_exts.push(ash::khr::swapchain::NAME.as_ptr());
             }
+            let avail_exts = instance.enumerate_device_extension_properties(pdev)?;
+            let has = |n: &CStr| avail_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
+            let rt = has(ash::khr::acceleration_structure::NAME) && has(ash::khr::ray_query::NAME) && has(ash::khr::deferred_host_operations::NAME);
+            if rt {
+                dev_exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
+                dev_exts.push(ash::khr::ray_query::NAME.as_ptr());
+                dev_exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
+            }
+            eprintln!("ray tracing: {}", if rt { "on" } else { "not supported" });
             let feats = vk::PhysicalDeviceFeatures::default()
                 .image_cube_array(true)
                 .sampler_anisotropy(true)
@@ -146,7 +156,10 @@ impl Ctx {
                 .runtime_descriptor_array(true)
                 .descriptor_binding_partially_bound(true)
                 .shader_sampled_image_array_non_uniform_indexing(true)
-                .descriptor_binding_variable_descriptor_count(true);
+                .descriptor_binding_variable_descriptor_count(true)
+                .buffer_device_address(rt);
+            let mut fas = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+            let mut frq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
                 .dynamic_rendering(true)
                 .synchronization2(true);
@@ -156,6 +169,7 @@ impl Ctx {
                 .enabled_features(&feats)
                 .push_next(&mut f12)
                 .push_next(&mut f13);
+            let dci = if rt { dci.push_next(&mut fas).push_next(&mut frq) } else { dci };
             let device = instance.create_device(pdev, &dci, None)?;
             let queue = device.get_device_queue(qfam, 0);
 
@@ -164,7 +178,7 @@ impl Ctx {
                 device: device.clone(),
                 physical_device: pdev,
                 debug_settings: Default::default(),
-                buffer_device_address: false,
+                buffer_device_address: rt,
                 allocation_sizes: Default::default(),
             })?;
             let pool = device.create_command_pool(
@@ -175,6 +189,7 @@ impl Ctx {
             )?;
             let surface_i = display.map(|_| ash::khr::surface::Instance::new(&entry, &instance));
             let swap_d = display.map(|_| ash::khr::swapchain::Device::new(&instance, &device));
+            let accel = if rt { Some(ash::khr::acceleration_structure::Device::new(&instance, &device)) } else { None };
             Ok(Ctx {
                 entry,
                 instance,
@@ -186,6 +201,7 @@ impl Ctx {
                 pool,
                 surface_i,
                 swap_d,
+                accel,
                 props,
             })
         }
@@ -222,6 +238,10 @@ impl Ctx {
         })?;
         self.destroy_buffer(staging);
         Ok(dst)
+    }
+
+    pub fn address(&self, b: &Buffer) -> u64 {
+        unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b.buf)) }
     }
 
     pub fn destroy_buffer(&self, mut b: Buffer) {

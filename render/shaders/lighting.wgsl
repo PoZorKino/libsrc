@@ -124,7 +124,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 }
             }
             var direct = vec3f(0.0);
-            if (mode != 0u && mode != 3u) {
+            if (mode != 0u && mode != 3u && mode < 8u) {
                 let noise = ign(vec2f(id.xy));
                 let ng = geo_normal(px, p, size, n);
                 for (var j = 0u; j < tn; j++) {
@@ -158,7 +158,28 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                     indirect = max(baked - direct, vec3f(0.0)) * frame.params.y;
                 }
             }
-            if (mode == 0u) {
+            if (mode >= 8u) {
+                var live = baked;
+                if ((flags & 16u) == 0u && lmuv.x >= 0.0) {
+                    let lv = textureSampleLevel(live_in, samp_clamp, lmuv, 0.0);
+                    live = lv.rgb;
+                    if (mode == 10u) {
+                        live = vec3f(1.0 - lv.a, lv.a * 0.3, 0.0) + lv.rgb * 0.5;
+                    }
+                }
+                var bounce = indirect;
+                if (estimate) {
+                    bounce = max(baked - live, vec3f(0.0)) * frame.params.y;
+                }
+                if ((flags & 16u) != 0u) {
+                    bounce = vec3f(0.0);
+                }
+                if (mode == 8u) {
+                    color = albedo * (live + bounce);
+                } else {
+                    color = live;
+                }
+            } else if (mode == 0u) {
                 color = albedo * baked;
             } else if (mode == 1u) {
                 color = albedo * (direct + frame.fog_color.w);

@@ -6,6 +6,7 @@ mod ui;
 mod gma;
 mod mdl;
 mod renderer;
+mod rt;
 mod vkctx;
 mod vmt;
 mod vpk;
