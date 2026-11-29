@@ -213,6 +213,7 @@ pub struct Renderer {
     lrest: Image,
     budget_buf: Buffer,
     live_snap: Vec<[f32; 18]>,
+    live_params: [f32; 3],
     live_global: bool,
     live_sph: Vec<[f32; 4]>,
     tier_frames: u32,
@@ -999,6 +1000,7 @@ impl Renderer {
             lrest,
             budget_buf,
             live_snap: Vec::new(),
+            live_params: [-1.0; 3],
             live_global: true,
             live_sph: Vec::new(),
             tier_frames: 0,
@@ -1555,6 +1557,11 @@ impl Renderer {
                 }
                 self.live_snap = keys;
             }
+            let lp = [p.light_size, p.sun_angle, p.sky];
+            if lp != self.live_params {
+                self.live_params = lp;
+                self.live_global = true;
+            }
             if self.luxel_count > 0 && p.mode >= 8 {
                 let lc = self.luxel_count as u64;
                 let target = LIVE_TARGET;
@@ -1563,11 +1570,12 @@ impl Renderer {
                     self.tier_frames = 0;
                     self.direct_left = (target as u64 * lc.div_ceil(self.live_budget as u64)) as u32 + target + 2;
                 } else if !self.live_sph.is_empty() {
-                    self.direct_left = self.direct_left.max(2 * target + 2);
+                    self.tier_frames = 0;
+                    self.direct_left = self.direct_left.max((target as u64 * lc.div_ceil(self.live_budget as u64)) as u32 + target + 2);
                 }
                 let period = self.luxel_count.div_ceil(self.bounce_budget).max(1);
-                if self.live_global || !self.live_sph.is_empty() {
-                    self.bounce_left = 48 * period;
+                if self.live_global || !self.live_sph.is_empty() || self.direct_left > 0 {
+                    self.bounce_left = self.bounce_left.max(64 * period);
                 }
                 let groups = self.luxel_count.div_ceil(64);
                 let gx = groups.min(65535);

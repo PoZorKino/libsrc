@@ -50,14 +50,15 @@ struct LuxFace {
     kind: LuxKind,
 }
 
-fn lux_at(lf: &LuxFace, verts: &[Vertex], s: f32, t: f32) -> (Vec3, Vec3) {
+fn lux_at(lf: &LuxFace, verts: &[Vertex], s: f32, t: f32) -> (Vec3, Vec3, bool) {
     let s = s.clamp(0.0, (lf.w - 1) as f32);
     let t = t.clamp(0.0, (lf.h - 1) as f32);
     match &lf.kind {
         LuxKind::Brush { poly, minv, pd, mins, l0w, l1w, origin, n } => {
-            let q = polygon_clamp(poly, glam::Vec2::new(s, t));
+            let q0 = glam::Vec2::new(s, t);
+            let q = polygon_clamp(poly, q0);
             let rhs = Vec3::new(q.x + mins[0] as f32 - l0w, q.y + mins[1] as f32 - l1w, *pd);
-            (*minv * rhs + *origin, *n)
+            (*minv * rhs + *origin, *n, q != q0)
         }
         LuxKind::Disp { base, ns, n } => {
             let ns = *ns;
@@ -70,11 +71,36 @@ fn lux_at(lf: &LuxFace, verts: &[Vertex], s: f32, t: f32) -> (Vec3, Vec3) {
             let v = |x: usize, y: usize| verts[*base as usize + y * ns + x];
             let p = |vx: Vertex| Vec3::from(vx.pos);
             let nr = |vx: Vertex| Vec3::from(vx.normal);
-            let pp = p(v(x0, y0)).lerp(p(v(x0 + 1, y0)), fx).lerp(p(v(x0, y0 + 1)).lerp(p(v(x0 + 1, y0 + 1)), fx), fy);
-            let nn = nr(v(x0, y0)).lerp(nr(v(x0 + 1, y0)), fx).lerp(nr(v(x0, y0 + 1)).lerp(nr(v(x0 + 1, y0 + 1)), fx), fy).normalize_or(*n);
-            (pp, nn)
+            let c0 = v(x0, y0);
+            let c1 = v(x0 + 1, y0);
+            let c2 = v(x0, y0 + 1);
+            let c3 = v(x0 + 1, y0 + 1);
+            let (a, b, c, wa, wb, wc) = if (x0 + y0) % 2 == 0 {
+                if fx + fy <= 1.0 {
+                    (c0, c1, c2, 1.0 - fx - fy, fx, fy)
+                } else {
+                    (c3, c1, c2, fx + fy - 1.0, 1.0 - fy, 1.0 - fx)
+                }
+            } else if fx >= fy {
+                (c0, c1, c3, 1.0 - fx, fx - fy, fy)
+            } else {
+                (c0, c2, c3, 1.0 - fy, fy - fx, fx)
+            };
+            let pp = p(a) * wa + p(b) * wb + p(c) * wc;
+            let nn = (nr(a) * wa + nr(b) * wb + nr(c) * wc).normalize_or(*n);
+            (pp, nn, false)
         }
     }
+}
+
+fn live_k(lf: &LuxFace, dens: f32) -> f32 {
+    let want = (lf.lsize / dens).max(1e-3);
+    let mut k = 2f32.powf(want.log2().round()).clamp(0.25, 16.0);
+    let span = (lf.w.max(lf.h) - 1).max(1) as f32;
+    while k > 0.25 && span * k + 4.0 > 4096.0 {
+        k *= 0.5;
+    }
+    k
 }
 
 fn polygon_clamp(poly: &[glam::Vec2], q: glam::Vec2) -> glam::Vec2 {
@@ -104,7 +130,7 @@ fn polygon_clamp(poly: &[glam::Vec2], q: glam::Vec2) -> glam::Vec2 {
             best = p;
         }
     }
-    best + (c - best).normalize_or_zero() * 0.25
+    best + (c - best).normalize_or_zero() * 0.25f32.min((c - best).length() * 0.5)
 }
 
 pub struct Draw {
@@ -728,7 +754,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
         lux_faces
             .iter()
             .map(|lf| {
-                let k = (lf.lsize / d).clamp(1.0, 4.0);
+                let k = live_k(lf, d);
                 let lw = ((lf.w - 1) as f32 * k).ceil() as f64 + 3.0;
                 let lh = ((lf.h - 1) as f32 * k).ceil() as f64 + 3.0;
                 lw * lh
@@ -742,7 +768,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
     let mut live_packer = Packer { width: 4096, x: 0, y: 0, row_h: 0 };
     let mut placed: Vec<(u32, u32, u32, u32, f32)> = Vec::with_capacity(lux_faces.len());
     for lf in &lux_faces {
-        let k = (lf.lsize / dens).clamp(1.0, 4.0);
+        let k = live_k(lf, dens);
         let lw = ((lf.w - 1) as f32 * k).ceil() as u32 + 1;
         let lh = ((lf.h - 1) as f32 * k).ceil() as u32 + 1;
         let (x, y) = live_packer.place(lw + 2, lh + 2);
@@ -756,10 +782,10 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
             for bx in -1..=lw as i32 {
                 let cx = bx.clamp(0, lw as i32 - 1) as f32;
                 let cy = by.clamp(0, lh as i32 - 1) as f32;
-                let (p, n) = lux_at(lf, &vertices, cx / k, cy / k);
+                let (p, n, clamped) = lux_at(lf, &vertices, cx / k, cy / k);
                 let ax = (lx as i32 + bx) as u32;
                 let ay = (ly as i32 + by) as u32;
-                luxels.push(Luxel { pos: p.into(), xy: ax | (ay << 16), n: n.into(), pad: size });
+                luxels.push(Luxel { pos: p.into(), xy: ax | (ay << 16), n: n.into(), pad: if clamped { size * 0.25 } else { size } });
             }
         }
         for v in vertices[lf.vstart..lf.vend].iter_mut() {

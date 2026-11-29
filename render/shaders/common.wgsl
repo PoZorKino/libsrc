@@ -128,22 +128,21 @@ fn light_falloff(l: Light, p: vec3f) -> vec4f {
     if (dist > l.range) {
         return vec4f(ld, 0.0);
     }
-    let rs = max(frame.shadow_params.x * 2.0, 12.0);
-    let d2 = dist * dist + rs * rs;
+    let d2 = dist * dist + 4.0;
     var f = 1.0 / max(l.atten.x + l.atten.y * sqrt(d2) + l.atten.z * d2, 1e-4);
-    let r = dist / l.range;
-    let w = saturate(1.0 - r * r * r * r);
-    f *= w * w;
+    f *= saturate((1.0 - dist / l.range) / 0.15);
     if (l.kind == KIND_SPOT) {
         let sd = dot(-ld, l.dir);
         if (sd <= l.cone.y) {
             return vec4f(ld, 0.0);
         }
+        f *= sd;
         if (sd < l.cone.x) {
-            f *= (sd - l.cone.y) / max(l.cone.x - l.cone.y, 1e-4);
-        }
-        if (l.exponent != 0.0 && l.exponent != 1.0) {
-            f *= pow(sd, l.exponent);
+            var mult = saturate((sd - l.cone.y) / max(l.cone.x - l.cone.y, 1e-4));
+            if (l.exponent != 0.0 && l.exponent != 1.0) {
+                mult = pow(mult, l.exponent);
+            }
+            f *= mult;
         }
     }
     if (l.kind == KIND_SURFACE) {

@@ -45,14 +45,14 @@ fn visible(o: vec3f, d: vec3f, tmax: f32) -> bool {
     return h.kind == RAY_QUERY_INTERSECTION_NONE;
 }
 
-fn snap(p: vec3f, n: vec3f) -> vec3f {
+fn snap(p: vec3f, n: vec3f, base: vec3f) -> vec3f {
     var rq: ray_query;
-    let o = p + n * 24.0;
-    rayQueryInitialize(&rq, acc, RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.0, 30.0, o, -n));
+    let o = p + n * 4.0;
+    rayQueryInitialize(&rq, acc, RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.0, 8.0, o, -n));
     rayQueryProceed(&rq);
     let h = rayQueryGetCommittedIntersection(&rq);
-    if (h.kind == RAY_QUERY_INTERSECTION_NONE) {
-        return p + n * 2.0;
+    if (h.kind == RAY_QUERY_INTERSECTION_NONE || abs(h.t - 4.0) > 1.5) {
+        return base + n * 1.0;
     }
     return o - n * h.t + n * 1.0;
 }
@@ -115,7 +115,7 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
     let lx = luxels[idx];
     let px = vec2i(i32(lx.xy & 0xffffu), i32(lx.xy >> 16u));
     let rest0 = textureLoad(lrest_out, px);
-    var cnt = u32(rest0.a + 0.5);
+    var cnt = u32(max(rest0.a, 0.0) + 0.5);
     var reset = (lpc.nsph & 0x100u) != 0u;
     let ns = min(lpc.nsph & 0xffu, 6u);
     for (var i = 0u; i < ns; i++) {
@@ -132,7 +132,7 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
     }
     if (atomicAdd(&budget_ctr[0], 1u) >= lpc.budget) {
         if (reset) {
-            textureStore(lrest_out, px, vec4f(rest0.rgb, 0.0));
+            textureStore(lrest_out, px, vec4f(rest0.rgb, -max(abs(rest0.a), 1.0)));
         }
         return;
     }
@@ -142,8 +142,20 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
     if (cnt == 0u) {
         var bi = vec4u(0xffffu);
         var bs = vec4f(0.0);
+        let ro0 = snap(lx.pos, n, lx.pos);
         for (var i = 0u; i < min(nl, 0xffffu); i++) {
-            let sc = lum(unshadowed(lights[i], lx.pos, n));
+            let l = lights[i];
+            var sc = lum(unshadowed(l, lx.pos, n));
+            if (sc <= bs.w) {
+                continue;
+            }
+            var vis = 0.0;
+            if (l.kind == KIND_SUN) {
+                vis = select(0.0, 1.0, visible(ro0, -l.dir, 1e5));
+            } else {
+                vis = select(0.0, 1.0, visible(ro0, normalize(l.pos - ro0), max(length(l.pos - ro0) - 1.0, 0.2)));
+            }
+            sc *= 0.05 + vis;
             if (sc <= bs.w) {
                 continue;
             }
@@ -169,7 +181,7 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
     let jx = (rnd(&seed) - 0.5) * lx.pad;
     let jy = (rnd(&seed) - 0.5) * lx.pad;
     let p = lx.pos + tb[0] * jx + tb[1] * jy;
-    let ro = snap(p, n);
+    let ro = snap(p, n, lx.pos);
     let wgt = 1.0 / f32(cnt + 1u);
     var mk = textureLoad(lmask_out, px);
     if (cnt == 0u) {
@@ -236,13 +248,26 @@ fn bounce(@builtin(global_invocation_id) id: vec3u) {
     if (idx >= lpc.count) {
         return;
     }
+    let lx = luxels[idx];
+    var breset = (lpc.nsph & 0x100u) != 0u;
+    let bns = min(lpc.nsph & 0xffu, 6u);
+    for (var i = 0u; i < bns; i++) {
+        let sp = lpc.sph[i];
+        if (distance(lx.pos, sp.xyz) < sp.w * 1.5 + lx.pad + 32.0) {
+            breset = true;
+        }
+    }
+    let bpx = vec2i(i32(lx.xy & 0xffffu), i32(lx.xy >> 16u));
+    if (breset) {
+        let pv = textureLoad(bounce_out, bpx);
+        textureStore(bounce_out, bpx, vec4f(pv.rgb, 0.0));
+    }
     if (((idx / 64u + lpc.seed) % lpc.period) != 0u) {
         return;
     }
-    let lx = luxels[idx];
     let p = lx.pos;
     let n = lx.n;
-    let ro = snap(p, n);
+    let ro = snap(p, n, p);
     var seed = hash(idx * 7919u + lpc.seed * 104729u + 17u);
     var t = vec3f(1.0, 0.0, 0.0);
     if (abs(n.x) > 0.9) {
@@ -276,8 +301,11 @@ fn bounce(@builtin(global_invocation_id) id: vec3u) {
     }
     let cur = sum / f32(rays);
     let px = vec2i(i32(lx.xy & 0xffffu), i32(lx.xy >> 16u));
-    let prev = textureLoad(bounce_out, px);
-    let blend = max(1.0 / (prev.a + 1.0), 1.0 / 24.0);
+    var prev = textureLoad(bounce_out, px);
+    if (breset) {
+        prev.a = 0.0;
+    }
+    let blend = max(1.0 / (prev.a + 1.0), 1.0 / 64.0);
     let res = mix(prev.rgb, cur, blend);
     textureStore(bounce_out, px, vec4f(res, min(prev.a + 1.0, 1000.0)));
 }

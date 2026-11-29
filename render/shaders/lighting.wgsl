@@ -6,6 +6,16 @@ fn wpos_at(q: vec2i, size: vec2u) -> vec4f {
     return vec4f(w.xyz / w.w, dd);
 }
 
+fn sun_map_ok(l: Light, p: vec3f) -> bool {
+    let ci = sun_cascade(p);
+    if (ci < 0) {
+        return false;
+    }
+    let c = shadow_mats[l.shadow + ci] * vec4f(p, 1.0);
+    let uv = c.xy * 0.5 + 0.5;
+    return all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0)) && c.z <= 1.0;
+}
+
 fn geo_normal(px: vec2i, p: vec3f, size: vec2u, fallback: vec3f) -> vec3f {
     let r = wpos_at(px + vec2i(1, 0), size);
     let l = wpos_at(px - vec2i(1, 0), size);
@@ -164,6 +174,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 var dbg = vec3f(0.0);
                 var bounce = vec3f(0.0);
                 if ((flags & 16u) == 0u && lmuv.x >= 0.0) {
+                    let nl = frame.counts.x;
                     let lsz = vec2f(textureDimensions(lrest_in));
                     let lim = vec2i(lsz) - 1;
                     let fp = lmv.zw * lsz - 0.5;
@@ -172,68 +183,112 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                     let st0 = textureLoad(lstate_in, clamp(vec2i(round(fp)), vec2i(0), lim), 0).xy;
                     var mw = vec4f(0.0);
                     var ww = vec4f(0.0);
+                    var miss = vec4f(0.0);
+                    var rs = vec3f(0.0);
+                    var rw = 0.0;
                     for (var k = 0; k < 4; k++) {
                         let o = vec2i(k & 1, k >> 1u);
                         let q = clamp(vec2i(b0) + o, vec2i(0), lim);
-                        if (textureLoad(lrest_in, q, 0).a < 0.5) {
+                        let rv = textureLoad(lrest_in, q, 0);
+                        if (abs(rv.a) < 0.5) {
                             continue;
                         }
                         let w = select(1.0 - fr.x, fr.x, o.x == 1) * select(1.0 - fr.y, fr.y, o.y == 1) + 1e-4;
                         let st = textureLoad(lstate_in, q, 0).xy;
                         let m = textureLoad(lmask_in, q, 0);
+                        var r = rv.rgb;
+                        for (var t = 0u; t < 4u; t++) {
+                            let lt = slot_of(st, t);
+                            if (lt >= nl) {
+                                continue;
+                            }
+                            var in0 = false;
+                            for (var j = 0u; j < 4u; j++) {
+                                if (slot_of(st0, j) == lt) {
+                                    in0 = true;
+                                }
+                            }
+                            if (!in0) {
+                                r += unshadowed(lights[lt], p, n) * m[t];
+                            }
+                        }
                         for (var j = 0u; j < 4u; j++) {
                             let li = slot_of(st0, j);
                             if (li == 0xffffu) {
                                 continue;
                             }
+                            var found = false;
                             for (var t = 0u; t < 4u; t++) {
                                 if (slot_of(st, t) == li) {
                                     mw[j] += m[t] * w;
                                     ww[j] += w;
+                                    found = true;
                                 }
                             }
+                            if (!found) {
+                                miss[j] += w;
+                            }
                         }
+                        rs += r * w;
+                        rw += w;
                     }
                     let noise = ign(vec2f(id.xy));
                     let ng = geo_normal(px, p, size, n);
+                    var sub = vec3f(0.0);
                     for (var j = 0u; j < 4u; j++) {
                         let li = slot_of(st0, j);
-                        if (li >= frame.counts.x) {
+                        if (li >= nl) {
                             continue;
                         }
                         let l = lights[li];
-                        let live_sm = l.shadow >= 0 && (frame.counts.w & 2u) != 0u && !(l.kind == KIND_SUN && sun_cascade(p) < 0);
-                        if (ww[j] <= 0.0 && !live_sm) {
+                        let u = unshadowed(l, p, n);
+                        var mm = mw[j] / max(ww[j], 1e-6);
+                        if (ww[j] <= 0.0) {
+                            mm = 0.0;
+                        }
+                        sub += u * mm * miss[j];
+                        var ms = mm;
+                        var smw = 0.0;
+                        if (l.shadow >= 0 && (frame.counts.w & 2u) != 0u) {
+                            if (l.kind == KIND_SUN) {
+                                if (sun_map_ok(l, p)) {
+                                    let vz = dot(p - frame.cam_pos.xyz, frame.cam_fwd.xyz);
+                                    let far = frame.cascade_splits[3];
+                                    smw = 1.0 - smoothstep(far * 0.8, far, vz);
+                                }
+                            } else {
+                                smw = 1.0;
+                            }
+                        }
+                        if (smw > 0.0) {
+                            let lf = light_falloff(l, p);
+                            let sm = shadow_soft(l, p, ng, noise) * smoothstep(0.0, 0.08, dot(ng, lf.xyz));
+                            ms = mix(mm, sm, smw);
+                        }
+                        if (ww[j] <= 0.0 && smw <= 0.0) {
                             continue;
                         }
-                        var ms = mw[j] / max(ww[j], 1e-6);
-                        if (live_sm) {
-                            let lf = light_falloff(l, p);
-                            ms = shadow_soft(l, p, ng, noise) * smoothstep(0.0, 0.08, dot(ng, lf.xyz));
-                        }
-                        slots += unshadowed(l, p, n) * ms;
+                        slots += u * ms;
                         if (j < 3u) {
                             dbg[j] = ms;
                         }
                     }
+                    rest = max((rs - sub) / max(rw, 1e-4), vec3f(0.0));
                     let ts = 1.0 / lsz;
-                    var rs = vec3f(0.0);
                     var bs = vec3f(0.0);
                     var bw = 0.0;
                     for (var by = -1; by <= 1; by++) {
                         for (var bx = -1; bx <= 1; bx++) {
                             let q = lmv.zw + vec2f(f32(bx), f32(by)) * ts * 0.75;
                             let lv = textureSampleLevel(lrest_in, samp_clamp, q, 0.0);
-                            if (lv.a <= 0.5) {
+                            if (abs(lv.a) <= 0.5) {
                                 continue;
                             }
                             let w = select(0.6, 1.0, bx == 0 && by == 0);
-                            rs += lv.rgb * w;
                             bs += textureSampleLevel(bounce_in, samp_clamp, q, 0.0).rgb * w;
                             bw += w;
                         }
                     }
-                    rest = rs / max(bw, 1e-4);
                     bounce = bs / max(bw, 1e-4) * frame.params.y;
                 }
                 if (mode == 8u) {
