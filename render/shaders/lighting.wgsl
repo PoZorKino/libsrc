@@ -167,15 +167,17 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                         live = vec3f(1.0 - lv.a, lv.a * 0.3, 0.0) + lv.rgb * 0.5;
                     }
                 }
-                var bounce = indirect;
-                if (estimate) {
-                    bounce = max(baked - live, vec3f(0.0)) * frame.params.y;
+                var bounce = vec3f(0.0);
+                if ((flags & 16u) == 0u && lmuv.x >= 0.0) {
+                    bounce = textureSampleLevel(bounce_in, samp_clamp, lmuv, 0.0).rgb * frame.params.y;
                 }
                 if ((flags & 16u) != 0u) {
                     bounce = vec3f(0.0);
                 }
                 if (mode == 8u) {
                     color = albedo * (live + bounce);
+                } else if (mode == 11u) {
+                    color = bounce;
                 } else {
                     color = live;
                 }

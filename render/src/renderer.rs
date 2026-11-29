@@ -190,6 +190,10 @@ pub struct Renderer {
     p_lighting: vk::Pipeline,
     p_scatter: vk::Pipeline,
     p_live: vk::Pipeline,
+    p_bounce: vk::Pipeline,
+    tri_buf: Buffer,
+    live2: Image,
+    bounce_frames: u32,
     accel: crate::rt::Accel,
     luxel_buf: Buffer,
     luxel_count: u32,
@@ -648,6 +652,9 @@ impl Renderer {
             T::STORAGE_BUFFER,
             T::STORAGE_IMAGE,
             T::SAMPLED_IMAGE,
+            T::STORAGE_BUFFER,
+            T::STORAGE_IMAGE,
+            T::SAMPLED_IMAGE,
         ];
         let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let (set_layouts, layout, pool, sets0, set1) = unsafe {
@@ -775,6 +782,7 @@ impl Renderer {
         let p_scatter = compute_pipeline(&ctx, layout, m_l, c"scatter")?;
         let m_live = ctx.shader(spv("live"))?;
         let p_live = compute_pipeline(&ctx, layout, m_live, c"direct")?;
+        let p_bounce = compute_pipeline(&ctx, layout, m_live, c"bounce")?;
         unsafe { ctx.device.destroy_shader_module(m_live, None) };
         let occ: Vec<u32> = world
             .draws
@@ -785,6 +793,28 @@ impl Renderer {
             .flat_map(|d| world.indices[d.first as usize..(d.first + d.count) as usize].iter().copied())
             .collect();
         let rt_pos: Vec<[f32; 3]> = world.vertices.iter().map(|v| v.pos).collect();
+        let (lw0, lh0) = world.lm_size;
+        let tri_data: Vec<[f32; 12]> = occ
+            .chunks(3)
+            .map(|t| {
+                let uv = |i: u32| {
+                    let v = &world.vertices[i as usize];
+                    if v.lmuv[0] >= 0.0 && (i as usize) < world.vert_refl.len() {
+                        [v.lmuv[0], v.lmuv[1]]
+                    } else {
+                        [-1.0, -1.0]
+                    }
+                };
+                let r = world.vert_refl.get(t[0] as usize).copied().unwrap_or([0.3; 3]);
+                let (a, b, c) = (uv(t[0]), uv(t[1]), uv(t[2]));
+                [a[0], a[1], b[0], b[1], c[0], c[1], lw0 as f32, lh0 as f32, r[0], r[1], r[2], 0.0]
+            })
+            .collect();
+        let tri_buf = if tri_data.is_empty() {
+            ctx.buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER, MemoryLocation::GpuOnly, "tris")?
+        } else {
+            ctx.upload_buffer(bytemuck::cast_slice(&tri_data), vk::BufferUsageFlags::STORAGE_BUFFER, "tris")?
+        };
         let accel = crate::rt::Accel::new(&ctx, &rt_pos, &occ)?;
         let luxel_count = world.luxels.len() as u32;
         let luxel_buf = if world.luxels.is_empty() {
@@ -796,7 +826,19 @@ impl Renderer {
             &ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.lm_size.0, world.lm_size.1, vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
             "live lm",
         )?;
+        let live2 = ctx.image(
+            &ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.lm_size.0, world.lm_size.1, vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
+            "live bounce",
+        )?;
         ctx.one_time(|cmd| unsafe {
+            ctx.img_barrier(cmd, &live2, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+            ctx.device.cmd_clear_color_image(
+                cmd,
+                live2.image,
+                vk::ImageLayout::GENERAL,
+                &vk::ClearColorValue { float32: [0.0; 4] },
+                &[vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }],
+            );
             ctx.img_barrier(cmd, &live, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
             ctx.device.cmd_clear_color_image(
                 cmd,
@@ -904,6 +946,10 @@ impl Renderer {
             p_lighting,
             p_scatter,
             p_live,
+            p_bounce,
+            tri_buf,
+            live2,
+            bounce_frames: 0,
             accel,
             luxel_buf,
             luxel_count,
@@ -1001,12 +1047,15 @@ impl Renderer {
                 (25, vk::DescriptorType::SAMPLED_IMAGE, img(t.refl.view, g)),
                 (28, vk::DescriptorType::STORAGE_IMAGE, img(self.live.view, g)),
                 (29, vk::DescriptorType::SAMPLED_IMAGE, img(self.live.view, g)),
+                (31, vk::DescriptorType::STORAGE_IMAGE, img(self.live2.view, g)),
+                (32, vk::DescriptorType::SAMPLED_IMAGE, img(self.live2.view, g)),
             ];
             let buf_infos = [
                 (0, vk::DescriptorType::UNIFORM_BUFFER, self.frame_buf.buf),
                 (1, vk::DescriptorType::STORAGE_BUFFER, self.light_buf.buf),
                 (2, vk::DescriptorType::STORAGE_BUFFER, self.mat_buf.buf),
                 (27, vk::DescriptorType::STORAGE_BUFFER, self.luxel_buf.buf),
+                (30, vk::DescriptorType::STORAGE_BUFFER, self.tri_buf.buf),
             ];
             let bi: Vec<[vk::DescriptorBufferInfo; 1]> = buf_infos
                 .iter()
@@ -1435,6 +1484,24 @@ impl Renderer {
                 d.cmd_dispatch(cmd, gx, gy, 1);
                 ctx.memory_barrier(cmd);
                 self.live_dirty = false;
+                self.bounce_frames = 0;
+            }
+            if self.luxel_count > 0 && p.mode == 8 && self.bounce_frames < 64 {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_bounce);
+                let groups = self.luxel_count.div_ceil(64);
+                let gx = groups.min(65535);
+                let gy = groups.div_ceil(gx);
+                let pc = [self.luxel_count, gx * 64, self.bounce_frames, self.frame_index as u32];
+                d.cmd_push_constants(
+                    cmd,
+                    self.layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::cast_slice(&pc),
+                );
+                d.cmd_dispatch(cmd, gx, gy, 1);
+                ctx.memory_barrier(cmd);
+                self.bounce_frames += 1;
             }
             if p.fog && p.fog_density > 0.0 {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_scatter);
@@ -1805,7 +1872,8 @@ impl Renderer {
         }
         self.accel.destroy(&ctx);
         ctx.destroy_image(self.live);
-        for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf] {
+        ctx.destroy_image(self.live2);
+        for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf, self.tri_buf] {
             ctx.destroy_buffer(b);
         }
         ctx

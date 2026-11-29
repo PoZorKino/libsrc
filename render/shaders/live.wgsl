@@ -18,6 +18,16 @@ var<push_constant> lpc: LPC;
 @group(0) @binding(27) var<storage, read> luxels: array<Luxel>;
 @group(0) @binding(28) var live_out: texture_storage_2d<rgba32float, write>;
 
+struct Tri {
+    uv01: vec4f,
+    uv2: vec2f,
+    pad0: vec2f,
+    refl: vec4f,
+}
+
+@group(0) @binding(30) var<storage, read> tris: array<Tri>;
+@group(0) @binding(31) var bounce_out: texture_storage_2d<rgba32float, read_write>;
+
 fn visible(o: vec3f, d: vec3f, tmax: f32) -> bool {
     var rq: ray_query;
     rayQueryInitialize(&rq, acc, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.1, tmax, o, d));
@@ -112,4 +122,63 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
         c += sky * (hits / f32(lpc.sky_rays));
     }
     textureStore(live_out, vec2i(i32(lx.xy & 0xffffu), i32(lx.xy >> 16u)), vec4f(c, 1.0));
+}
+
+fn total_at(uv: vec2f) -> vec3f {
+    return textureSampleLevel(live_in, samp_clamp, uv, 0.0).rgb + textureSampleLevel(bounce_in, samp_clamp, uv, 0.0).rgb;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn bounce(@builtin(global_invocation_id) id: vec3u) {
+    let idx = id.x + id.y * lpc.stride;
+    if (idx >= lpc.count) {
+        return;
+    }
+    let lx = luxels[idx];
+    let p = lx.pos;
+    let n = lx.n;
+    let ro = p + n * 0.5;
+    var seed = hash(idx * 7919u + lpc.seed * 104729u + 17u);
+    var t = vec3f(1.0, 0.0, 0.0);
+    if (abs(n.x) > 0.9) {
+        t = vec3f(0.0, 1.0, 0.0);
+    }
+    let tu = normalize(cross(n, t));
+    let tv = cross(n, tu);
+    let rays = 16u;
+    var sum = vec3f(0.0);
+    for (var k = 0u; k < rays; k++) {
+        let r1 = rnd(&seed);
+        let r2 = rnd(&seed);
+        let rr = sqrt(r1);
+        let ph = 6.2831853 * r2;
+        let d = normalize(tu * (rr * cos(ph)) + tv * (rr * sin(ph)) + n * sqrt(max(1.0 - r1, 0.0)));
+        var rq: ray_query;
+        rayQueryInitialize(&rq, acc, RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.1, 1e5, ro, d));
+        rayQueryProceed(&rq);
+        let h = rayQueryGetCommittedIntersection(&rq);
+        if (h.kind == RAY_QUERY_INTERSECTION_NONE) {
+            continue;
+        }
+        if (!h.front_face && false) {
+            continue;
+        }
+        let tr = tris[h.primitive_index];
+        if (tr.uv01.x < 0.0) {
+            continue;
+        }
+        let b = h.barycentrics;
+        let uv = tr.uv01.xy * (1.0 - b.x - b.y) + tr.uv01.zw * b.x + tr.uv2 * b.y;
+        sum += total_at(uv) * tr.refl.rgb;
+    }
+    let cur = sum / f32(rays);
+    let px = vec2i(i32(lx.xy & 0xffffu), i32(lx.xy >> 16u));
+    let prev = textureLoad(bounce_out, px);
+    let k = f32(lpc.sky_rays);
+    let blend = 1.0 / (k + 1.0);
+    var res = cur;
+    if (lpc.sky_rays > 0u) {
+        res = mix(prev.rgb, cur, max(blend, 0.08));
+    }
+    textureStore(bounce_out, px, vec4f(res, 1.0));
 }

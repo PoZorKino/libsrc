@@ -136,6 +136,7 @@ pub struct World {
     pub lm_full: Vec<f32>,
     pub lm_indirect: Option<Vec<f32>>,
     pub luxels: Vec<Luxel>,
+    pub vert_refl: Vec<[f32; 3]>,
     pub lights: Vec<Light>,
     pub sky_ambient: Vec3,
     pub sun_spread: f32,
@@ -279,6 +280,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
     eprintln!("3d skybox faces: {}", sky_faces.len());
     let mut batches: HashMap<(u32, u32, u32), Vec<u32>> = HashMap::new();
     let mut luxels: Vec<Luxel> = Vec::new();
+    let mut vert_refl: Vec<[f32; 3]> = Vec::new();
     let mut water_fog: HashMap<u32, [f32; 12]> = HashMap::new();
     let mut vertices: Vec<Vertex> = Vec::new();
 
@@ -383,6 +385,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                 (64.0, 64.0)
             };
 
+            let refl = if ti.texdata >= 0 { bsp.texdatas[ti.texdata as usize].reflectivity } else { [0.5; 3] };
             let lm = if f.lightofs >= 0 && flags & MAT_UNLIT == 0 {
                 let w = (f.lm_size[0] + 1) as u32;
                 let h = (f.lm_size[1] + 1) as u32;
@@ -429,6 +432,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                             ],
                             None => [-1.0, -1.0],
                         };
+                        vert_refl.push(refl);
                         vertices.push(Vertex {
                             pos: (flat + off + origin).into(),
                             normal: [0.0; 3],
@@ -524,6 +528,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                     None => [-1.0, -1.0],
                 };
                 let p = Vec3::from(*v) + origin;
+                vert_refl.push(refl);
                 vertices.push(Vertex { pos: p.into(), normal: n.into(), uv: [u, vv], lmuv, alpha: 0.0 });
             }
             let idx = batches.entry(key).or_default();
@@ -883,6 +888,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         lm_full,
         lm_indirect,
         luxels,
+        vert_refl,
         lights,
         sky_ambient,
         sun_spread,

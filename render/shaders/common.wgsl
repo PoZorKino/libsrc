@@ -66,6 +66,7 @@ struct Light {
 @group(0) @binding(24) var hdr_copy: texture_2d<f32>;
 @group(0) @binding(25) var refl_tex: texture_2d<f32>;
 @group(0) @binding(29) var live_in: texture_2d<f32>;
+@group(0) @binding(32) var bounce_in: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
 const KIND_POINT: u32 = 0u;
