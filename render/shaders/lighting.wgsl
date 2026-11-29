@@ -149,6 +149,9 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 let noise = ign(vec2f(id.xy));
                 for (var j = 0u; j < tn; j++) {
                     let l = lights[tile_lights[j]];
+                    if (estimate && l.extra.y > 0.5) {
+                        continue;
+                    }
                     let lf = light_falloff(l, p);
                     if (lf.w <= 0.0) {
                         continue;

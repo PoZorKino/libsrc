@@ -1056,7 +1056,7 @@ impl Renderer {
                 atten: l.atten.into(),
                 shadow,
                 cone: [l.stopdot, l.stopdot2, near, far],
-                extra: [if l.volumetric { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                extra: [if l.volumetric { 1.0 } else { 0.0 }, if l.shadows && shadow < 0 { 1.0 } else { 0.0 }, 0.0, 0.0],
             });
         }
         let _ = sun_dir;
