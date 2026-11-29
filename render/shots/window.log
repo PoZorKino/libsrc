@@ -1,8 +1,0 @@
-bsp v20 9460 faces, 960 texinfo, 138 worldlights, hdr=false, 1227 entities
-fs: 6 vpks, pak 0 files
-3d skybox faces: 2662
-world: 39585 verts, 31104 tris, 48 draws, 47 textures, lightmap 2048x2048, 137 lights
-loaded in 0.27s
-gpu: "NVIDIA GeForce RTX 4060 Ti"
-shadows: 42 2d layers (16 sky), 114 cubes
-renderer ready in 0.17s
