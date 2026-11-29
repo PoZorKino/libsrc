@@ -60,7 +60,7 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
     let lx = luxels[idx];
     let p = lx.pos;
     let n = lx.n;
-    let ro = p + n * 0.5;
+    let ro = p + n * 2.0;
     if (lpc.sky_rays == 999u) {
         textureStore(live_out, vec2i(i32(lx.xy & 0xffffu), i32(lx.xy >> 16u)), vec4f(n * 0.5 + 0.5, 1.0));
         return;
@@ -137,7 +137,7 @@ fn bounce(@builtin(global_invocation_id) id: vec3u) {
     let lx = luxels[idx];
     let p = lx.pos;
     let n = lx.n;
-    let ro = p + n * 0.5;
+    let ro = p + n * 2.0;
     var seed = hash(idx * 7919u + lpc.seed * 104729u + 17u);
     var t = vec3f(1.0, 0.0, 0.0);
     if (abs(n.x) > 0.9) {
@@ -145,7 +145,7 @@ fn bounce(@builtin(global_invocation_id) id: vec3u) {
     }
     let tu = normalize(cross(n, t));
     let tv = cross(n, tu);
-    let rays = 16u;
+    let rays = 32u;
     var sum = vec3f(0.0);
     for (var k = 0u; k < rays; k++) {
         let r1 = rnd(&seed);
@@ -158,9 +158,7 @@ fn bounce(@builtin(global_invocation_id) id: vec3u) {
         rayQueryProceed(&rq);
         let h = rayQueryGetCommittedIntersection(&rq);
         if (h.kind == RAY_QUERY_INTERSECTION_NONE) {
-            continue;
-        }
-        if (!h.front_face && false) {
+            sum += frame.sky_ambient.rgb * 0.0;
             continue;
         }
         let tr = tris[h.primitive_index];

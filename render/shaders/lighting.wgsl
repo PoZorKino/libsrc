@@ -169,7 +169,22 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 }
                 var bounce = vec3f(0.0);
                 if ((flags & 16u) == 0u && lmuv.x >= 0.0) {
-                    bounce = textureSampleLevel(bounce_in, samp_clamp, lmuv, 0.0).rgb * frame.params.y;
+                    let ts = 1.0 / vec2f(textureDimensions(bounce_in));
+                    var bs = vec3f(0.0);
+                    var bw = 0.0;
+                    for (var by = -1; by <= 1; by++) {
+                        for (var bx = -1; bx <= 1; bx++) {
+                            let q = lmuv + vec2f(f32(bx), f32(by)) * ts * 0.75;
+                            let lv = textureSampleLevel(live_in, samp_clamp, q, 0.0);
+                            if (lv.a <= 0.5) {
+                                continue;
+                            }
+                            let w = select(0.6, 1.0, bx == 0 && by == 0);
+                            bs += textureSampleLevel(bounce_in, samp_clamp, q, 0.0).rgb * w;
+                            bw += w;
+                        }
+                    }
+                    bounce = bs / max(bw, 1e-4) * frame.params.y;
                 }
                 if ((flags & 16u) != 0u) {
                     bounce = vec3f(0.0);
