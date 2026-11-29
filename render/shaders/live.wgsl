@@ -81,10 +81,13 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
     }
     let lx = luxels[idx];
     let px = vec2i(i32(lx.xy & 0xffffu), i32(lx.xy >> 16u));
-    let p = lx.pos;
     let n = lx.n;
-    let ro = snap(p, n);
     var seed = hash(idx * 9781u + lpc.seed * 6151u + 3u);
+    let tb = basis_of(n);
+    let jx = (rnd(&seed) - 0.5) * lx.pad;
+    let jy = (rnd(&seed) - 0.5) * lx.pad;
+    let p = lx.pos + tb[0] * jx + tb[1] * jy;
+    let ro = snap(p, n);
     var c = vec3f(0.0);
     let nl = frame.counts.x;
     let spread = frame.shadow_params.y;

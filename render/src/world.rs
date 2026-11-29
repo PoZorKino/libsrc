@@ -33,7 +33,7 @@ pub struct Luxel {
     pub pad: f32,
 }
 
-fn emit_luxels(out: &mut Vec<Luxel>, ox: u32, oy: u32, w: u32, h: u32, at: impl Fn(u32, u32) -> (Vec3, Vec3)) {
+fn emit_luxels(out: &mut Vec<Luxel>, ox: u32, oy: u32, w: u32, h: u32, size: f32, at: impl Fn(u32, u32) -> (Vec3, Vec3)) {
     let grid: Vec<(Vec3, Vec3)> = (0..h).flat_map(|j| (0..w).map(move |i| (i, j))).map(|(i, j)| at(i, j)).collect();
     for by in -1..=h as i32 {
         for bx in -1..=w as i32 {
@@ -42,7 +42,7 @@ fn emit_luxels(out: &mut Vec<Luxel>, ox: u32, oy: u32, w: u32, h: u32, at: impl 
             let (p, n) = grid[(cy * w + cx) as usize];
             let ax = (ox as i32 + bx) as u32;
             let ay = (oy as i32 + by) as u32;
-            out.push(Luxel { pos: p.into(), xy: ax | (ay << 16), n: n.into(), pad: 0.0 });
+            out.push(Luxel { pos: p.into(), xy: ax | (ay << 16), n: n.into(), pad: size });
         }
     }
 }
@@ -385,6 +385,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                 (64.0, 64.0)
             };
 
+            let lsize = 1.0 / Vec3::new(ti.lm_vecs[0][0], ti.lm_vecs[0][1], ti.lm_vecs[0][2]).length().max(1e-4);
             let refl = if ti.texdata >= 0 { bsp.texdatas[ti.texdata as usize].reflectivity } else { [0.5; 3] };
             let lm = if f.lightofs >= 0 && flags & MAT_UNLIT == 0 {
                 let w = (f.lm_size[0] + 1) as u32;
@@ -477,7 +478,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                     let w = (f.lm_size[0] + 1) as u32;
                     let h = (f.lm_size[1] + 1) as u32;
                     let verts_ref = &vertices;
-                    emit_luxels(&mut luxels, ox, oy, w, h, |i, j| {
+                    emit_luxels(&mut luxels, ox, oy, w, h, lsize, |i, j| {
                         let gx = if w > 1 { i as f32 / (w - 1) as f32 } else { 0.0 } * (ns - 1) as f32;
                         let gy = if h > 1 { j as f32 / (h - 1) as f32 } else { 0.0 } * (ns - 1) as f32;
                         let x0 = (gx.floor() as usize).min(ns - 2);
@@ -508,7 +509,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                     .iter()
                     .map(|v| glam::Vec2::new(dot4(&l0, *v) - f.lm_mins[0] as f32, dot4(&l1, *v) - f.lm_mins[1] as f32))
                     .collect();
-                emit_luxels(&mut luxels, ox, oy, w, h, |i, j| {
+                emit_luxels(&mut luxels, ox, oy, w, h, lsize, |i, j| {
                     let q = polygon_clamp(&poly, glam::Vec2::new(i as f32, j as f32));
                     let rhs = Vec3::new(q.x + f.lm_mins[0] as f32 - l0[3], q.y + f.lm_mins[1] as f32 - l1[3], pd);
                     let p = minv * rhs + origin;
