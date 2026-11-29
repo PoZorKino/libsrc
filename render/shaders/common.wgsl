@@ -194,7 +194,7 @@ fn shadow_spot_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
     let search = clamp(ls * uv_per_world * 2.0, 2.0 / res, 0.03);
     var blockers = 0.0;
     var zb_sum = 0.0;
-    for (var i = 0; i < 16; i++) {
+    for (var i = 0; i < 16; i += 2) {
         let o = rot2(POISSON[i], noise * 6.2831853) * search;
         let tc = vec2i(clamp((uv + o) * res, vec2f(0.0), vec2f(res - 1.0)));
         let d = textureLoad(shadow_2d, tc, layer, 0);
@@ -211,11 +211,11 @@ fn shadow_spot_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
     let pen_world = ls * max(zr - zb, 0.0) / max(zb, 1.0);
     let radius = clamp(pen_world * uv_per_world, 1.0 / res, 0.03);
     var sum = 0.0;
-    for (var i = 0; i < 16; i++) {
+    for (var i = 0; i < 12; i++) {
         let o = rot2(POISSON[i], noise * 6.2831853 + 1.7) * radius;
         sum += textureSampleCompareLevel(shadow_2d, samp_cmp, uv + o, layer, ndc.z);
     }
-    return sum / 16.0;
+    return sum / 12.0;
 }
 
 fn shadow_cube_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
@@ -234,7 +234,7 @@ fn shadow_cube_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
     let search = clamp(ls / ma * 1.5, 2.0 / res, 0.08);
     var blockers = 0.0;
     var zb_sum = 0.0;
-    for (var i = 0; i < 16; i++) {
+    for (var i = 0; i < 16; i += 2) {
         let o = rot2(POISSON[i], noise * 6.2831853) * search;
         let sd = dir + bs[0] * o.x + bs[1] * o.y;
         let bd = textureSampleLevel(shadow_cube, samp_point, sd, l.shadow, 0);
@@ -250,12 +250,12 @@ fn shadow_cube_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
     let pen = ls * max(ma - zb, 0.0) / (max(zb, 1.0) * ma);
     let radius = clamp(pen, 1.5 / res, 0.08);
     var sum = 0.0;
-    for (var i = 0; i < 16; i++) {
+    for (var i = 0; i < 12; i++) {
         let o = rot2(POISSON[i], noise * 6.2831853 + 1.7) * radius;
         let sd = dir + bs[0] * o.x + bs[1] * o.y;
         sum += textureSampleCompareLevel(shadow_cube, samp_cmp, sd, l.shadow, rf);
     }
-    return sum / 16.0;
+    return sum / 12.0;
 }
 
 fn shadow_sun_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
@@ -280,7 +280,7 @@ fn shadow_sun_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
     let search = clamp(ang * 800.0 * uv_per_world, 2.0 / res, 48.0 / res);
     var blockers = 0.0;
     var db_sum = 0.0;
-    for (var i = 0; i < 16; i++) {
+    for (var i = 0; i < 16; i += 2) {
         let o = rot2(POISSON[i], noise * 6.2831853) * search;
         let tc = vec2i(clamp((uv + o) * res, vec2f(0.0), vec2f(res - 1.0)));
         let d = textureLoad(shadow_2d, tc, layer, 0);
@@ -295,11 +295,11 @@ fn shadow_sun_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
     let dist = (c.z - db_sum / blockers) * range;
     let radius = clamp(dist * ang * uv_per_world, 1.0 / res, 48.0 / res);
     var sum = 0.0;
-    for (var i = 0; i < 16; i++) {
+    for (var i = 0; i < 12; i++) {
         let o = rot2(POISSON[i], noise * 6.2831853 + 1.7) * radius;
         sum += textureSampleCompareLevel(shadow_2d, samp_cmp, uv + o, layer, c.z);
     }
-    return sum / 16.0;
+    return sum / 12.0;
 }
 
 fn shadow_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
@@ -457,13 +457,9 @@ fn sky_visibility(p: vec3f, n: vec3f, noise: f32) -> f32 {
         let uv = c.xy * 0.5 + 0.5;
         var v = 1.0;
         if (all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0)) && c.z <= 1.0) {
-            v = 0.0;
-            for (var k = 0; k < 3; k++) {
-                let a = (noise + f32(k) / 3.0 + f32(i) * 0.37) * 6.2831853;
-                let o = vec2f(cos(a), sin(a)) * (5.0 / res);
-                v += textureSampleCompareLevel(shadow_2d, samp_cmp, uv + o, base + i, c.z);
-            }
-            v /= 3.0;
+            let a = (noise + f32(i) * 0.37) * 6.2831853;
+            let o = vec2f(cos(a), sin(a)) * (4.0 / res);
+            v = textureSampleCompareLevel(shadow_2d, samp_cmp, uv + o, base + i, c.z);
         }
         num += w * v;
     }

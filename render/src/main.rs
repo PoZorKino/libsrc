@@ -264,6 +264,7 @@ fn run_shot(a: &Args) -> Result<()> {
             d.queue_submit(r.ctx.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], r.fence)?;
             d.wait_for_fences(&[r.fence], true, u64::MAX)?;
         }
+        r.read_timings();
         if a.sweep.is_some() && f >= warm {
             let step = f - warm;
             let every = (a.frames / 4).max(1);
@@ -276,6 +277,7 @@ fn run_shot(a: &Args) -> Result<()> {
         }
     }
     eprintln!("{} frames in {:.2} ms/frame", a.frames + warm, t.elapsed().as_secs_f32() * 1000.0 / (a.frames + warm) as f32);
+    eprintln!("gpu ms: shadows {:.2} gbuffer {:.2} volume {:.2} scatter+lighting {:.2} water {:.2} tonemap {:.2}", r.timings[0], r.timings[1], r.timings[2], r.timings[3], r.timings[4], r.timings[5]);
     if a.sweep.is_some() {
         return Ok(());
     }

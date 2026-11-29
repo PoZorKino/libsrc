@@ -144,7 +144,13 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                     if (term <= 0.0) {
                         continue;
                     }
-                    let sh = shadow_soft(l, p, ng, noise) * term;
+                    let contrib = max(l.color.x, max(l.color.y, l.color.z)) * lf.w * ndl;
+                    var sh = 0.0;
+                    if (contrib < 0.03) {
+                        sh = shadow_hard(l, p + ng * 2.0) * term;
+                    } else {
+                        sh = shadow_soft(l, p, ng, noise) * term;
+                    }
                     direct += l.color * (lf.w * ndl * sh);
                 }
                 direct += frame.sky_ambient.rgb * sky_visibility(p, n, noise);

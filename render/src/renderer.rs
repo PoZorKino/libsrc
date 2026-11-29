@@ -234,6 +234,8 @@ pub struct Renderer {
     sky_cam: Option<(Vec3, f32)>,
     sky_fog: Option<([f32; 3], [f32; 3])>,
     pub capture_ui: bool,
+    qpool: vk::QueryPool,
+    pub timings: [f32; 6],
     free_layers: Vec<u32>,
     free_cubes: Vec<u32>,
     slot_want: Vec<Want>,
@@ -834,6 +836,7 @@ impl Renderer {
             (cmd, fence)
         };
 
+        let ctx_qpool = unsafe { ctx.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(8), None)? };
         let targets = make_targets(&ctx, w, h)?;
         let draws = world
             .draws
@@ -899,6 +902,8 @@ impl Renderer {
             sky_cam: world.sky_cam,
             sky_fog: world.sky_fog,
             capture_ui: false,
+            qpool: unsafe { ctx_qpool },
+            timings: [0.0; 6],
             free_layers,
             free_cubes,
             slot_want,
@@ -1223,6 +1228,8 @@ impl Renderer {
         unsafe {
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            d.cmd_reset_query_pool(cmd, self.qpool, 0, 8);
+            d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.qpool, 0);
             let sets = [self.sets0[parity], self.set1];
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &sets, &[]);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &sets, &[]);
@@ -1261,6 +1268,7 @@ impl Renderer {
             let _ = opaque_count;
 
             let t = &self.targets;
+            d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.qpool, 1);
             for i in [&t.albedo, &t.normal, &t.lmuv] {
                 ctx.img_barrier(cmd, i, vk::ImageLayout::READ_ONLY_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
             }
@@ -1333,6 +1341,7 @@ impl Renderer {
             }
             ctx.img_barrier(cmd, &t.depth, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL, vk::ImageLayout::READ_ONLY_OPTIMAL);
 
+            d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.qpool, 2);
             if p.fog {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_inject);
                 d.cmd_dispatch(cmd, VOL_DIMS[0].div_ceil(4), VOL_DIMS[1].div_ceil(4), VOL_DIMS[2].div_ceil(4));
@@ -1342,6 +1351,7 @@ impl Renderer {
                 ctx.memory_barrier(cmd);
             }
 
+            d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.qpool, 3);
             if p.fog && p.fog_density > 0.0 {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_scatter);
                 d.cmd_dispatch(cmd, (w / 2).max(1).div_ceil(16), (h / 2).max(1).div_ceil(16), 1);
@@ -1351,6 +1361,7 @@ impl Renderer {
             d.cmd_dispatch(cmd, w.div_ceil(16), h.div_ceil(16), 1);
             ctx.memory_barrier(cmd);
 
+            d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.qpool, 4);
             if !self.water_draws.is_empty() {
                 let t = &self.targets;
                 let (rw, rh) = (t.refl.extent.width, t.refl.extent.height);
@@ -1448,6 +1459,7 @@ impl Renderer {
                 ctx.memory_barrier(cmd);
             }
 
+            d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.qpool, 5);
             ctx.barrier(cmd, out, vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 0, 1);
             let oa = [vk::RenderingAttachmentInfo::default()
                 .image_view(out_view)
@@ -1519,6 +1531,7 @@ impl Renderer {
                 }
             }
             ctx.barrier(cmd, out, vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, final_layout, 0, 1);
+            d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.qpool, 6);
             d.end_command_buffer(cmd)?;
         }
         self.frame_index += 1;
@@ -1645,6 +1658,20 @@ impl Renderer {
     pub fn view_proj(&self, cam: &Camera) -> Mat4 {
         let (w, h) = (self.targets.w, self.targets.h);
         cam.proj(w as f32 / h as f32) * cam.view()
+    }
+
+    pub fn read_timings(&mut self) {
+        let mut q = [0u64; 7];
+        let ok = unsafe {
+            self.ctx.device.get_query_pool_results(self.qpool, 0, &mut q, vk::QueryResultFlags::TYPE_64)
+        };
+        if ok.is_ok() {
+            let tp = self.ctx.props.limits.timestamp_period as f64 / 1e6;
+            for k in 0..6 {
+                let ms = (q[k + 1].saturating_sub(q[k])) as f64 * tp;
+                self.timings[k] = self.timings[k] * 0.9 + ms as f32 * 0.1;
+            }
+        }
     }
 
     pub fn light_count(&self) -> usize {
