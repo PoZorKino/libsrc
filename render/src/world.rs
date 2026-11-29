@@ -513,7 +513,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
     if !skyname.is_empty() {
         let mut ids = [0u32; 6];
         let mut ok = true;
-        for (k, suf) in ["ft", "bk", "lf", "rt", "up", "dn"].iter().enumerate() {
+        for (k, suf) in ["rt", "lf", "bk", "ft", "up", "dn"].iter().enumerate() {
             let tex = vmt::load(fs, &format!("skybox/{}{}", skyname, suf)).and_then(|m| m.basetexture);
             match tex {
                 Some(t) => {
