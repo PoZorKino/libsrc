@@ -181,7 +181,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
         let fv = textureSampleLevel(vol_integrated, samp_clamp, vec3f(uv, clamp(w, 0.0, 1.0)), 0.0);
         color = color * fv.a + fv.rgb;
         if (frame.params.z > 0.0) {
-            let sn = fract(ign(vec2f(id.xy)) + frame.vol.z * 0.61803398875);
+            let sn = ign(vec2f(id.xy) + vec2f(17.0, 59.0));
             for (var j = 0u; j < tn; j++) {
                 let l = lights[tile_lights[j]];
                 if (l.kind != KIND_SUN) {
