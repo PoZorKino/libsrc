@@ -385,7 +385,7 @@ fn scatter_light(l: Light, o: vec3f, rd: vec3f, tmax: f32, noise: f32) -> vec3f 
     let hg_max = (1.0 + g) / (4.0 * PI * (1.0 - g) * (1.0 - g));
     let fpk = 1.0 / max(l.atten.x + l.atten.y * dd + l.atten.z * dd * dd, 1e-4);
     let est = max(l.color.x, max(l.color.y, l.color.z)) * sigma * hg_max * fpk * dd * (tb - ta);
-    if (est < 0.002) {
+    if (est < 0.0004) {
         return vec3f(0.0);
     }
     var steps = 8u;

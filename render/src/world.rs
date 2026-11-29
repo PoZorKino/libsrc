@@ -170,7 +170,7 @@ pub fn light_range(color: Vec3, c: f32, l: f32, q: f32, radius: f32) -> f32 {
         return radius;
     }
     let i = color.max_element();
-    let thr = 0.01;
+    let thr = 0.003;
     let target = i / thr;
     let d = if q > 1e-6 {
         (-l + (l * l - 4.0 * q * (c - target)).max(0.0).sqrt()) / (2.0 * q)
