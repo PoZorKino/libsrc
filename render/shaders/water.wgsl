@@ -65,9 +65,9 @@ fn fs(i: WOut) -> @location(0) vec4f {
     var refr = textureSampleLevel(hdr_copy, samp_clamp, ruv, 0.0).rgb;
     let thick = max(lin_b - lin_s, 0.0);
     let fogend = max(wpc.fog.w, 8.0);
-    let ray_len = thick / max(dot(-v, frame.cam_fwd.xyz), 0.1);
+    let ray_len = thick;
     let fs = wpc.wat.x;
-    let absorb = saturate(ray_len / (fogend * 0.4));
+    let absorb = saturate(ray_len / (fogend * 0.3));
     let fs_unused = fs;
     refr = mix(refr, wpc.fog.rgb * frame.sky_ambient.w, absorb);
 
