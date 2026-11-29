@@ -10,7 +10,7 @@ use std::ffi::CStr;
 
 pub const NEAR: f32 = 4.0;
 const SHADOW_RES: u32 = 2048;
-const MAX_SPOTS: usize = 24;
+const MAX_SPOTS: usize = 40;
 const MAX_CUBES: usize = 128;
 const CASCADES: usize = 4;
 const SKY_DIRS: u32 = 24;
@@ -40,6 +40,13 @@ struct FrameUbo {
     shadow_params: Vec4,
     sky_ambient: Vec4,
     fog_height: Vec4,
+    sky_tex0: [u32; 4],
+    sky_tex1: [u32; 4],
+    sp0: Vec4,
+    sp1: Vec4,
+    sp2: Vec4,
+    sp3: Vec4,
+    sp4: Vec4,
 }
 
 #[repr(C)]
@@ -186,6 +193,9 @@ pub struct Renderer {
     sky_base: u32,
     sky_mats: Vec<Mat4>,
     sky_dirty: bool,
+    sky_faces: Option<[u32; 6]>,
+    skypaint: Option<crate::world::SkyPaint>,
+    start: std::time::Instant,
 }
 
 fn spv(name: &str) -> &'static [u8] {
@@ -764,6 +774,9 @@ impl Renderer {
             sky_base,
             sky_mats,
             sky_dirty: true,
+            sky_faces: world.sky_faces,
+            skypaint: world.skypaint,
+            start: std::time::Instant::now(),
         };
         r.write_sets();
         eprintln!("renderer ready in {:.2}s", t0.elapsed().as_secs_f32());
@@ -1029,7 +1042,7 @@ impl Renderer {
             inv_view_proj: vp.inverse(),
             prev_view_proj: self.prev_view_proj,
             view,
-            cam_pos: cam.pos.extend(self.frame_index as f32 * 0.016),
+            cam_pos: cam.pos.extend(self.start.elapsed().as_secs_f32() * self.skypaint.map(|s| s.starspeed).unwrap_or(0.0)),
             cam_fwd: cam.forward().extend(1.0 / (cam.fov_y.to_radians() * 0.5).tan()),
             screen: Vec4::new(w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32),
             params: Vec4::new(p.exposure, p.indirect_scale, if p.fog { p.fog_density } else { 0.0 }, p.fog_g),
@@ -1045,6 +1058,20 @@ impl Renderer {
             shadow_params: Vec4::new(p.light_size, p.sun_angle, 1.0, NEAR),
             sky_ambient: (self.sky_ambient + Vec3::splat(0.02)).extend(p.sky),
             fog_height: Vec4::new(self.scene_center.z - self.scene_radius, 0.0, p.fog_ambient, self.sky_mats.len() as f32),
+            sky_tex0: match self.sky_faces {
+                Some(f) => [f[0], f[1], f[2], f[3]],
+                None => [0; 4],
+            },
+            sky_tex1: match (self.skypaint, self.sky_faces) {
+                (Some(sp), _) => [0, 0, 2, sp.stars.unwrap_or(0)],
+                (None, Some(f)) => [f[4], f[5], 1, 0],
+                _ => [0; 4],
+            },
+            sp0: self.skypaint.map(|s| s.top.extend(s.fadebias)).unwrap_or(Vec4::ZERO),
+            sp1: self.skypaint.map(|s| s.bottom.extend(s.duskscale)).unwrap_or(Vec4::ZERO),
+            sp2: self.skypaint.map(|s| s.dusk.extend(s.starscale)).unwrap_or(Vec4::ZERO),
+            sp3: self.skypaint.map(|s| s.sunnormal.extend(s.sunsize)).unwrap_or(Vec4::ZERO),
+            sp4: self.skypaint.map(|s| s.suncolor.extend(s.starfade)).unwrap_or(Vec4::ZERO),
         };
         self.frame_buf.write(0, &[ubo]);
         self.prev_view_proj = vp;

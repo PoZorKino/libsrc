@@ -14,6 +14,13 @@ struct Frame {
     shadow_params: vec4f,
     sky_ambient: vec4f,
     fog_height: vec4f,
+    sky_tex0: vec4u,
+    sky_tex1: vec4u,
+    sp0: vec4f,
+    sp1: vec4f,
+    sp2: vec4f,
+    sp3: vec4f,
+    sp4: vec4f,
 }
 
 struct Light {
@@ -344,6 +351,9 @@ fn hg(cos_t: f32, g: f32) -> f32 {
 
 fn scatter_light(l: Light, o: vec3f, rd: vec3f, tmax: f32, noise: f32) -> vec3f {
     let sigma = frame.params.z;
+    if (l.shadow < 0) {
+        return vec3f(0.0);
+    }
     let oc = o - l.pos;
     let b = dot(oc, rd);
     let c = dot(oc, oc) - l.range * l.range;
@@ -358,7 +368,7 @@ fn scatter_light(l: Light, o: vec3f, rd: vec3f, tmax: f32, noise: f32) -> vec3f 
         return vec3f(0.0);
     }
     let delta = dot(l.pos - o, rd);
-    let dd = max(length(o + rd * delta - l.pos), 0.5);
+    let dd = max(length(o + rd * delta - l.pos), 8.0);
     let ta = atan2(t0 - delta, dd);
     let tb = atan2(t1 - delta, dd);
     let g = frame.params.w;

@@ -1,3 +1,57 @@
+@group(1) @binding(0) var mat_tex: binding_array<texture_2d<f32>>;
+
+fn sky_sample(d: vec3f) -> vec3f {
+    let a = abs(d);
+    var idx = 0u;
+    var uv = vec2f(0.5);
+    if (a.x >= a.y && a.x >= a.z) {
+        if (d.x > 0.0) {
+            idx = frame.sky_tex0.x;
+            uv = vec2f(-d.y, -d.z) / a.x;
+        } else {
+            idx = frame.sky_tex0.y;
+            uv = vec2f(d.y, -d.z) / a.x;
+        }
+    } else if (a.y >= a.z) {
+        if (d.y > 0.0) {
+            idx = frame.sky_tex0.z;
+            uv = vec2f(d.x, -d.z) / a.y;
+        } else {
+            idx = frame.sky_tex0.w;
+            uv = vec2f(-d.x, -d.z) / a.y;
+        }
+    } else {
+        if (d.z > 0.0) {
+            idx = frame.sky_tex1.x;
+            uv = vec2f(-d.y, d.x) / a.z;
+        } else {
+            idx = frame.sky_tex1.y;
+            uv = vec2f(-d.y, -d.x) / a.z;
+        }
+    }
+    let t = uv * 0.5 + 0.5;
+    return textureSampleLevel(mat_tex[idx], samp_clamp, t, 0.0).rgb;
+}
+
+fn sky_paint(d: vec3f) -> vec3f {
+    let up = saturate(d.z);
+    var c = mix(frame.sp1.xyz, frame.sp0.xyz, pow(up, frame.sp0.w));
+    let horizon = pow(1.0 - abs(d.z), 8.0 / max(frame.sp1.w, 0.05));
+    let sun_h = normalize(vec2f(frame.sp3.x, frame.sp3.y) + vec2f(1e-4, 0.0));
+    let toward = dot(normalize(d.xy + vec2f(1e-5, 0.0)), sun_h) * 0.5 + 0.5;
+    c += frame.sp2.xyz * horizon * mix(0.35, 1.0, toward) * 0.25;
+    if (frame.sp3.w > 0.0) {
+        let s = dot(d, frame.sp3.xyz);
+        c += frame.sp4.xyz * pow(saturate(s), 2000.0 / frame.sp3.w);
+    }
+    if (frame.sky_tex1.w != 0u && d.z > 0.0) {
+        let p = d.xy / (d.z + 0.25) * frame.sp2.w * 0.5 + vec2f(frame.cam_pos.w, frame.cam_pos.w * 0.3);
+        let cl = textureSampleLevel(mat_tex[frame.sky_tex1.w], samp_wrap, p, 0.0);
+        c += cl.rgb * (frame.sp4.w * 6.0) * saturate(d.z * 4.0);
+    }
+    return c;
+}
+
 var<workgroup> tile_max: atomic<u32>;
 var<workgroup> tile_count: atomic<u32>;
 var<workgroup> tile_lights: array<u32, 512>;
@@ -44,6 +98,11 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     let ray = normalize(pn0.xyz / pn0.w - frame.cam_pos.xyz);
     let sky_t = saturate(ray.z * 1.5);
     var color = mix(vec3f(0.62, 0.70, 0.82), vec3f(0.22, 0.38, 0.72), sqrt(sky_t)) * frame.sky_ambient.w;
+    if (frame.sky_tex1.z == 1u) {
+        color = sky_sample(ray) * frame.sky_ambient.w;
+    } else if (frame.sky_tex1.z == 2u) {
+        color = sky_paint(ray) * frame.sky_ambient.w;
+    }
     var tmax = 4000.0;
     if (d > 0.0) {
         let wp = frame.inv_view_proj * vec4f(ndc, d, 1.0);

@@ -49,6 +49,22 @@ pub struct Light {
     pub range: f32,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct SkyPaint {
+    pub top: Vec3,
+    pub bottom: Vec3,
+    pub fadebias: f32,
+    pub duskscale: f32,
+    pub dusk: Vec3,
+    pub sunnormal: Vec3,
+    pub sunsize: f32,
+    pub suncolor: Vec3,
+    pub starfade: f32,
+    pub starscale: f32,
+    pub starspeed: f32,
+    pub stars: Option<u32>,
+}
+
 pub struct World {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
@@ -60,6 +76,8 @@ pub struct World {
     pub lights: Vec<Light>,
     pub sky_ambient: Vec3,
     pub sun_spread: f32,
+    pub sky_faces: Option<[u32; 6]>,
+    pub skypaint: Option<SkyPaint>,
     pub spawn: (Vec3, f32),
     pub mins: Vec3,
     pub maxs: Vec3,
@@ -479,6 +497,65 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         .find(|e| e.get("classname").map(|c| c == "light_environment").unwrap_or(false))
         .and_then(|e| e.get("SunSpreadAngle").and_then(|v| v.trim().parse::<f32>().ok()))
         .unwrap_or(0.0);
+    let skyname = bsp
+        .entities
+        .iter()
+        .find(|e| e.get("classname").map(|c| c == "worldspawn").unwrap_or(false))
+        .and_then(|e| e.get("skyname").cloned())
+        .unwrap_or_default();
+    let mut sky_faces = None;
+    if !skyname.is_empty() {
+        let mut ids = [0u32; 6];
+        let mut ok = true;
+        for (k, suf) in ["ft", "bk", "lf", "rt", "up", "dn"].iter().enumerate() {
+            let tex = vmt::load(fs, &format!("skybox/{}{}", skyname, suf)).and_then(|m| m.basetexture);
+            match tex {
+                Some(t) => {
+                    let id = tc.get(&t);
+                    if id == 0 {
+                        ok = false;
+                    }
+                    ids[k] = id;
+                }
+                None => ok = false,
+            }
+        }
+        eprintln!("skybox {}: {}", skyname, if ok { "loaded" } else { "missing faces" });
+        if ok {
+            sky_faces = Some(ids);
+        }
+    }
+    let skypaint = bsp
+        .entities
+        .iter()
+        .find(|e| e.get("classname").map(|c| c == "env_skypaint").unwrap_or(false))
+        .map(|e| {
+            let v3 = |k: &str, d: [f32; 3]| e.get(k).and_then(|s| parse_vec3(s)).map(Vec3::from).unwrap_or(Vec3::from(d));
+            let f = |k: &str, d: f32| e.get(k).and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(d);
+            let draw_stars = f("drawstars", 0.0) != 0.0;
+            let stars = if draw_stars {
+                e.get("startexture").map(|t| tc.get(t)).filter(|&i| i != 0)
+            } else {
+                None
+            };
+            SkyPaint {
+                top: v3("topcolor", [0.2, 0.5, 1.0]),
+                bottom: v3("bottomcolor", [0.8, 1.0, 1.0]),
+                fadebias: f("fadebias", 1.0).max(0.01),
+                duskscale: f("duskscale", 0.5),
+                dusk: v3("duskcolor", [1.0, 0.2, 0.0]) * f("duskintensity", 1.0),
+                sunnormal: v3("sunnormal", [0.4, 0.0, 0.01]).normalize_or(Vec3::Z),
+                sunsize: f("sunsize", 2.0),
+                suncolor: v3("suncolor", [0.2, 0.1, 0.0]),
+                starfade: f("starfade", 1.5),
+                starscale: f("starscale", 0.5).max(0.01),
+                starspeed: f("starspeed", 0.01),
+                stars,
+            }
+        });
+    if skypaint.is_some() {
+        eprintln!("env_skypaint found, clouds {:?}", skypaint.unwrap().stars);
+    }
     let mut spawn = (Vec3::new(0.0, 0.0, 64.0), 0.0);
     for e in &bsp.entities {
         let cls = e.get("classname").map(|s| s.as_str()).unwrap_or("");
@@ -532,6 +609,8 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         lights,
         sky_ambient,
         sun_spread,
+        sky_faces,
+        skypaint,
         spawn,
         mins: if gmin.x <= gmax.x { gmin } else { Vec3::from(m0.mins) },
         maxs: if gmin.x <= gmax.x { gmax } else { Vec3::from(m0.maxs) },
