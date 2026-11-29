@@ -37,8 +37,9 @@ struct GOut {
 @vertex
 fn vs(v: VIn) -> VOut {
     var o: VOut;
-    o.clip = gpc.vp * vec4f(v.pos, 1.0);
-    o.normal = v.normal;
+    let om = objs[gpc.pad];
+    o.clip = gpc.vp * (om * vec4f(v.pos, 1.0));
+    o.normal = (om * vec4f(v.normal, 0.0)).xyz;
     o.uv = v.uv;
     o.lmuv = v.lmuv;
     o.alpha = v.alpha;

@@ -36,6 +36,7 @@ struct Tri {
 @group(0) @binding(34) var lstate_out: texture_storage_2d<rg32uint, read_write>;
 @group(0) @binding(36) var lmask_out: texture_storage_2d<rgba32float, read_write>;
 @group(0) @binding(38) var lrest_out: texture_storage_2d<rgba32float, read_write>;
+@group(0) @binding(41) var skyvis_out: texture_storage_2d<r32float, write>;
 
 fn visible(o: vec3f, d: vec3f, tmax: f32) -> bool {
     var rq: ray_query;
@@ -308,4 +309,31 @@ fn bounce(@builtin(global_invocation_id) id: vec3u) {
     let blend = max(1.0 / (prev.a + 1.0), 1.0 / 64.0);
     let res = mix(prev.rgb, cur, blend);
     textureStore(bounce_out, px, vec4f(res, min(prev.a + 1.0, 1000.0)));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn skybake(@builtin(global_invocation_id) id: vec3u) {
+    let idx = id.x + id.y * lpc.stride + lpc.seed;
+    if (idx >= lpc.count) {
+        return;
+    }
+    let lx = luxels[idx];
+    let px = vec2i(i32(lx.xy & 0xffffu), i32(lx.xy >> 16u));
+    let n = lx.n;
+    let ro = snap(lx.pos, n, lx.pos);
+    let tb = basis_of(n);
+    var seed = hash(idx * 2654435761u + 77u);
+    let rays = 48u;
+    var hits = 0.0;
+    for (var k = 0u; k < rays; k++) {
+        let r1 = (f32(k) + rnd(&seed)) / f32(rays);
+        let r2 = rnd(&seed);
+        let rr = sqrt(r1);
+        let ph = 6.2831853 * r2;
+        let d = normalize(tb[0] * (rr * cos(ph)) + tb[1] * (rr * sin(ph)) + n * sqrt(max(1.0 - r1, 0.0)));
+        if (visible(ro, d, 1e5)) {
+            hits += 1.0;
+        }
+    }
+    textureStore(skyvis_out, px, vec4f(hits / f32(rays), 0.0, 0.0, 1.0));
 }

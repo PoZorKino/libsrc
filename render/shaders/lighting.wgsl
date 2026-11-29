@@ -163,7 +163,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 }
             }
             var direct = vec3f(0.0);
-            if (mode != 0u && mode != 3u && mode < 8u) {
+            if ((mode != 0u && mode != 3u && mode < 8u) || mode == 12u) {
                 let noise = ign(vec2f(id.xy));
                 let ng = geo_normal(px, p, size, n);
                 for (var j = 0u; j < tn; j++) {
@@ -194,12 +194,19 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                     }
                     direct += l.color * (lf.w * ndl * sh);
                 }
-                direct += frame.sky_ambient.rgb * sky_visibility(p, n, noise);
+                var sv = sky_visibility(p, n, noise);
+                if ((flags & 24u) == 0u && lmuv.x >= 0.0) {
+                    sv = textureSampleLevel(skyvis_in, samp_clamp, lmv.zw, 0.0).r;
+                }
+                direct += frame.sky_ambient.rgb * sv;
+                if (mode == 12u) {
+                    direct = vec3f(sv, fract(lmv.z * 512.0), fract(lmv.w * 512.0));
+                }
                 if (estimate) {
                     indirect = max(baked - direct, vec3f(0.0)) * frame.params.y;
                 }
             }
-            if (mode >= 8u) {
+            if (mode >= 8u && mode != 12u) {
                 var rest = baked;
                 var slots = vec3f(0.0);
                 var dbg = vec3f(0.0);
@@ -342,7 +349,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 color = albedo * (direct + indirect);
             } else if (mode == 3u) {
                 color = baked;
-            } else if (mode == 4u) {
+            } else if (mode == 4u || mode == 12u) {
                 color = direct;
             } else if (mode == 7u) {
                 color = vec3f(0.0);

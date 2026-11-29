@@ -226,6 +226,7 @@ pub struct World {
     pub objects: Vec<Obj>,
     pub hulls: Vec<(Vec<Vec3>, bool)>,
     pub col_tris: Vec<[Vec3; 3]>,
+    pub occluders: Vec<Vec<Vec3>>,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub draws: Vec<Draw>,
@@ -346,12 +347,16 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
     let mut objects: Vec<Obj> = Vec::new();
     let mut hulls: Vec<(Vec<Vec3>, bool)> = Vec::new();
     let mut col_tris: Vec<[Vec3; 3]> = Vec::new();
+    let mut occluders: Vec<Vec<Vec3>> = Vec::new();
     let brush_pts = |bi: usize| -> Vec<Vec3> { bsp.brush_hull(bi).into_iter().map(Vec3::from).collect() };
     for bi in bsp.model_brushes(0) {
         let c = bsp.brushes[bi].contents;
         if c & (SOLIDISH | PLAYERCLIP) != 0 {
             let pts = brush_pts(bi);
             if pts.len() >= 4 {
+                if c & 1 != 0 && c & (2 | 8) == 0 {
+                    occluders.push(pts.clone());
+                }
                 hulls.push((pts, c & SOLIDISH == 0));
             }
         }
@@ -1130,6 +1135,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
         objects,
         hulls,
         col_tris,
+        occluders,
         textures: tc.textures,
         lm_size: (lm_w, lm_h),
         live_size: (live_w, live_h),

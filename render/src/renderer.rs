@@ -213,6 +213,8 @@ pub struct Renderer {
     lrest: Image,
     budget_buf: Buffer,
     live_snap: Vec<[f32; 18]>,
+    skyvis: Image,
+    p_skybake: vk::Pipeline,
     obj_buf: Buffer,
     obj_bounds: Vec<(Vec3, f32)>,
     obj_mats: Vec<Mat4>,
@@ -710,6 +712,8 @@ impl Renderer {
             T::STORAGE_IMAGE,
             T::SAMPLED_IMAGE,
             T::STORAGE_BUFFER,
+            T::STORAGE_IMAGE,
+            T::SAMPLED_IMAGE,
         ];
         let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let (set_layouts, layout, pool, sets0, set1) = unsafe {
@@ -838,6 +842,7 @@ impl Renderer {
         let m_live = ctx.shader(spv("live"))?;
         let p_live = compute_pipeline(&ctx, layout, m_live, c"direct")?;
         let p_bounce = compute_pipeline(&ctx, layout, m_live, c"bounce")?;
+        let p_skybake = compute_pipeline(&ctx, layout, m_live, c"skybake")?;
         unsafe { ctx.device.destroy_shader_module(m_live, None) };
         let occ: Vec<u32> = world
             .draws
@@ -847,9 +852,27 @@ impl Renderer {
             })
             .flat_map(|d| world.indices[d.first as usize..(d.first + d.count) as usize].iter().copied())
             .collect();
-        let rt_pos: Vec<[f32; 3]> = world.vertices.iter().map(|v| v.pos).collect();
+        let mut occ = occ;
+        let mut rt_pos: Vec<[f32; 3]> = world.vertices.iter().map(|v| v.pos).collect();
+        let render_tris = occ.len() / 3;
+        for h in &world.occluders {
+            let c = h.iter().fold(Vec3::ZERO, |a, b| a + *b) / h.len() as f32;
+            let pts: Vec<rapier3d::math::Vector> = h
+                .iter()
+                .map(|p| {
+                    let q = *p + (c - *p).normalize_or_zero() * 0.25;
+                    rapier3d::math::Vector::new(q.x, q.y, q.z)
+                })
+                .collect();
+            let (hv, hi) = rapier3d::parry::transformation::convex_hull(&pts);
+            let base = rt_pos.len() as u32;
+            rt_pos.extend(hv.iter().map(|v| [v.x, v.y, v.z]));
+            for t in hi {
+                occ.extend_from_slice(&[base + t[0], base + t[1], base + t[2]]);
+            }
+        }
         let (lw0, lh0) = world.lm_size;
-        let tri_data: Vec<[f32; 12]> = occ
+        let tri_data: Vec<[f32; 12]> = occ[..render_tris * 3]
             .chunks(3)
             .map(|t| {
                 let uv = |i: u32| {
@@ -864,6 +887,7 @@ impl Renderer {
                 let (a, b, c) = (uv(t[0]), uv(t[1]), uv(t[2]));
                 [a[0], a[1], b[0], b[1], c[0], c[1], lw0 as f32, lh0 as f32, r[0], r[1], r[2], 0.0]
             })
+            .chain(std::iter::repeat([-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, lw0 as f32, lh0 as f32, 0.3, 0.3, 0.3, 0.0]).take(occ.len() / 3 - render_tris))
             .collect();
         let tri_buf = if tri_data.is_empty() {
             ctx.buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER, MemoryLocation::GpuOnly, "tris")?
@@ -889,11 +913,14 @@ impl Renderer {
         let lstate = ctx.image(&ImageDesc::d2(vk::Format::R32G32_UINT, world.live_size.0, world.live_size.1, lusage), "live state")?;
         let lmask = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "live mask")?;
         let lrest = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "live rest")?;
+        let skyvis = ctx.image(&ImageDesc::d2(vk::Format::R32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "sky vis")?;
         let budget_buf = ctx.buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuOnly, "live budget")?;
         ctx.one_time(|cmd| unsafe {
             let whole = [vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }];
             ctx.img_barrier(cmd, &lstate, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
             ctx.device.cmd_clear_color_image(cmd, lstate.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { uint32: [u32::MAX; 4] }, &whole);
+            ctx.img_barrier(cmd, &skyvis, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+            ctx.device.cmd_clear_color_image(cmd, skyvis.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [1.0; 4] }, &whole);
             for im in [&lmask, &lrest] {
                 ctx.img_barrier(cmd, im, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
                 ctx.device.cmd_clear_color_image(cmd, im.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0; 4] }, &whole);
@@ -1021,6 +1048,8 @@ impl Renderer {
             lrest,
             budget_buf,
             live_snap: Vec::new(),
+            skyvis,
+            p_skybake,
             obj_buf,
             obj_mats: vec![Mat4::IDENTITY; obj_bounds.len() + 1],
             obj_bounds,
@@ -1088,8 +1117,39 @@ impl Renderer {
             slot_want,
         };
         r.write_sets();
+        r.bake_sky()?;
         eprintln!("renderer ready in {:.2}s", t0.elapsed().as_secs_f32());
         Ok(r)
+    }
+
+    fn bake_sky(&self) -> Result<()> {
+        if self.luxel_count == 0 {
+            return Ok(());
+        }
+        let t = std::time::Instant::now();
+        let chunk = 1_000_000u32;
+        let mut off = 0u32;
+        while off < self.luxel_count {
+            let n = (self.luxel_count - off).min(chunk);
+            let groups = n.div_ceil(64);
+            let gx = groups.min(65535);
+            let gy = groups.div_ceil(gx);
+            let mut pc = [0u32; 32];
+            pc[0] = self.luxel_count;
+            pc[1] = gx * 64;
+            pc[2] = off;
+            self.ctx.one_time(|cmd| unsafe {
+                let d = &self.ctx.device;
+                let sets = [self.sets0[0], self.set1];
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &sets, &[]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_skybake);
+                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE, 0, bytemuck::cast_slice(&pc));
+                d.cmd_dispatch(cmd, gx, gy, 1);
+            })?;
+            off += n;
+        }
+        eprintln!("sky visibility baked in {:.2}s", t.elapsed().as_secs_f32());
+        Ok(())
     }
 
     fn write_sets(&self) {
@@ -1136,6 +1196,8 @@ impl Renderer {
                 (37, vk::DescriptorType::SAMPLED_IMAGE, img(self.lmask.view, g)),
                 (38, vk::DescriptorType::STORAGE_IMAGE, img(self.lrest.view, g)),
                 (39, vk::DescriptorType::SAMPLED_IMAGE, img(self.lrest.view, g)),
+                (41, vk::DescriptorType::STORAGE_IMAGE, img(self.skyvis.view, g)),
+                (42, vk::DescriptorType::SAMPLED_IMAGE, img(self.skyvis.view, g)),
             ];
             let buf_infos = [
                 (0, vk::DescriptorType::UNIFORM_BUFFER, self.frame_buf.buf),
@@ -2019,7 +2081,7 @@ impl Renderer {
         unsafe {
             let d = &ctx.device;
             let _ = d.device_wait_idle();
-            for p in [self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap] {
+            for p in [self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap, self.p_skybake] {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
@@ -2051,6 +2113,7 @@ impl Renderer {
         ctx.destroy_image(self.lstate);
         ctx.destroy_image(self.lmask);
         ctx.destroy_image(self.lrest);
+        ctx.destroy_image(self.skyvis);
         for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf, self.tri_buf, self.budget_buf, self.obj_buf] {
             ctx.destroy_buffer(b);
         }

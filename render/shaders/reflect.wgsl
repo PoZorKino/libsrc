@@ -4,6 +4,7 @@ struct RPC {
     tex2: u32,
     flags: u32,
     h: f32,
+    obj: u32,
 }
 
 var<push_constant> rpc: RPC;
@@ -27,8 +28,9 @@ struct ROut {
 @vertex
 fn vs(v: RIn) -> ROut {
     var o: ROut;
-    o.clip = rpc.vp * vec4f(v.pos, 1.0);
-    o.wp = v.pos;
+    let wp = (objs[rpc.obj] * vec4f(v.pos, 1.0)).xyz;
+    o.clip = rpc.vp * vec4f(wp, 1.0);
+    o.wp = wp;
     o.uv = v.uv;
     o.lmuv = v.lmuv;
     o.alpha = v.alpha;

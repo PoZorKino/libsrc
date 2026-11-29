@@ -67,6 +67,8 @@ struct Light {
 @group(0) @binding(25) var refl_tex: texture_2d<f32>;
 @group(0) @binding(29) var live_in: texture_2d<f32>;
 @group(0) @binding(32) var bounce_in: texture_2d<f32>;
+@group(0) @binding(40) var<storage, read> objs: array<mat4x4f>;
+@group(0) @binding(42) var skyvis_in: texture_2d<f32>;
 @group(0) @binding(35) var lstate_in: texture_2d<u32>;
 @group(0) @binding(37) var lmask_in: texture_2d<f32>;
 @group(0) @binding(39) var lrest_in: texture_2d<f32>;
