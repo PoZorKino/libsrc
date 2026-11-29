@@ -31,69 +31,75 @@ fn vs(v: WIn) -> WOut {
     return o;
 }
 
-fn to_gamma(v: vec2f) -> vec2f {
-    return pow(max(v, vec2f(0.0)), vec2f(1.0 / 2.2));
-}
-
 fn depth_px(uv: vec2f) -> f32 {
     let size = vec2f(frame.screen.xy);
     let p = vec2i(clamp(uv * size, vec2f(0.0), size - 1.0));
     return textureLoad(gb_depth, p, 0);
 }
 
+fn bump(uv: vec2f) -> vec4f {
+    let s = textureSample(mat_tex[wpc.tex.x], samp_wrap, uv);
+    let g = pow(max(s.rgb, vec3f(0.0)), vec3f(1.0 / 2.2));
+    return vec4f(g * 2.0 - 1.0, s.a);
+}
+
+fn fog_alpha(suv: vec2f, lin_s: f32) -> f32 {
+    let d = depth_px(suv);
+    let lin_b = select(1e9, frame.shadow_params.w / d, d > 0.0);
+    let range = max(wpc.fog.w - wpc.wat.x, 1.0);
+    return saturate(max(lin_b - lin_s, 0.0) / range);
+}
+
 @fragment
 fn fs(i: WOut) -> @location(0) vec4f {
     let t = wpc.prm.x;
     let near = frame.shadow_params.w;
-    let n1 = textureSample(mat_tex[wpc.tex.x], samp_wrap, i.uv * 1.0 + t * vec2f(0.05, 0.03)).rg;
-    let n2 = textureSample(mat_tex[wpc.tex.x], samp_wrap, i.uv * 1.63 - t * vec2f(0.04, 0.06)).rg;
-    let tn = ((to_gamma(n1) * 2.0 - 1.0) + (to_gamma(n2) * 2.0 - 1.0)) * 0.5;
-    let n = normalize(vec3f(tn * wpc.prm.y * 1.5, 1.0));
-    let v = normalize(frame.cam_pos.xyz - i.wp);
+    let scroll1 = vec2f(wpc.prm.y, wpc.prm.z);
+    let scroll2 = vec2f(bitcast<f32>(wpc.tex.y), bitcast<f32>(wpc.tex.z));
+
+    var nrm = bump(i.uv);
+    if (abs(scroll1.x) > 0.0) {
+        let f45 = vec2f(i.uv.x + i.uv.y, i.uv.y - i.uv.x);
+        let n1 = bump(f45 * 0.1 + t * scroll1);
+        let n2 = bump(vec2f(i.uv.y, i.uv.x) * 0.45 + t * scroll2);
+        nrm = 0.33 * (nrm + n1 + n2);
+    }
 
     let suv = i.clip.xy * frame.screen.zw;
     let lin_s = near / max(i.clip.z, 1e-7);
-    let fade_d = saturate(400.0 / lin_s + 0.15);
-    var ruv = suv + tn * wpc.wat.y * 0.02 * fade_d;
-    var db = depth_px(ruv);
-    var lin_b = select(1e9, near / db, db > 0.0);
+    var fog_d = fog_alpha(suv, lin_s);
+
+    let ofs = nrm.xy * nrm.w * fog_d;
+    let refl_uv = suv + ofs * wpc.wat.z;
+    var refr_uv = suv + ofs * wpc.wat.y;
+    let db = depth_px(refr_uv);
+    let lin_b = select(1e9, near / db, db > 0.0);
     if (lin_b < lin_s) {
-        ruv = suv;
-        db = depth_px(ruv);
-        lin_b = select(1e9, near / db, db > 0.0);
+        refr_uv = suv;
+    } else {
+        fog_d = fog_alpha(refr_uv, lin_s);
     }
-    var refr = textureSampleLevel(hdr_copy, samp_clamp, ruv, 0.0).rgb;
-    let thick = max(lin_b - lin_s, 0.0);
-    let fogend = max(wpc.fog.w, 8.0);
-    let ray_len = thick;
-    let fs = wpc.wat.x;
-    let absorb = saturate(ray_len / (fogend * 0.3));
-    let fs_unused = fs;
-    refr = mix(refr, wpc.fog.rgb * frame.sky_ambient.w, absorb);
 
-    let r = reflect(-v, n);
-    let sky = sky_color(normalize(vec3f(r.xy, max(r.z, 0.12)))) * frame.sky_ambient.w;
-    let wob = tn * wpc.wat.z * 0.06 * fade_d;
-    let rs = textureSampleLevel(refl_tex, samp_clamp, suv + wob, 0.0);
-    var refl = mix(sky, rs.rgb, rs.a);
-    refl *= wpc.prm.z;
+    let rs = textureSampleLevel(refl_tex, samp_clamp, refl_uv, 0.0);
+    let eye = normalize(frame.cam_pos.xyz - i.wp);
+    let rdir = reflect(-eye, normalize(vec3f(nrm.xy, max(nrm.z, 0.2))));
+    let sky = sky_color(normalize(vec3f(rdir.xy, max(rdir.z, 0.05)))) * frame.sky_ambient.w;
+    let refl = mix(sky, rs.rgb, rs.a);
 
-    let f = pow(1.0 - saturate(dot(n, v)), 2.5);
+    var refr = textureSampleLevel(hdr_copy, samp_clamp, refr_uv, 0.0).rgb;
+    refr = mix(refr, wpc.fog.rgb * frame.sky_ambient.w, saturate(fog_d - 0.05));
+
+    let ndv = saturate(dot(eye, nrm.xyz));
+    var f = pow(1.0 - ndv, 5.0);
+    f *= saturate((fog_d - 0.05) * 20.0);
     var col = mix(refr, refl, f);
+
     if (wpc.prm.w > 0.5 && wpc.prm.w < 1.5) {
         col = refr;
     } else if (wpc.prm.w > 1.5 && wpc.prm.w < 2.5) {
         col = refl;
     } else if (wpc.prm.w > 2.5) {
-        col = vec3f(f, rs.a, saturate(thick / 200.0));
-    }
-
-    if (frame.extra.x != 0xffffffffu) {
-        let l = lights[frame.extra.x];
-        let ls = -l.dir;
-        let h = normalize(ls + v);
-        let sh = shadow_hard(l, i.wp + vec3f(0.0, 0.0, 2.0));
-        col += l.color * pow(max(dot(n, h), 0.0), 2500.0) * 3.0 * sh * max(ls.z, 0.0);
+        col = vec3f(f, rs.a, fog_d);
     }
 
     if ((frame.counts.w & 1u) != 0u) {

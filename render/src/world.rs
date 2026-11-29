@@ -32,6 +32,7 @@ pub struct Draw {
     pub flags: u32,
     pub fog: [f32; 4],
     pub water: [f32; 4],
+    pub scroll: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -223,7 +224,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
     let sky_faces = bsp.skybox_faces();
     eprintln!("3d skybox faces: {}", sky_faces.len());
     let mut batches: HashMap<(u32, u32, u32), Vec<u32>> = HashMap::new();
-    let mut water_fog: HashMap<u32, [f32; 8]> = HashMap::new();
+    let mut water_fog: HashMap<u32, [f32; 12]> = HashMap::new();
     let mut vertices: Vec<Vertex> = Vec::new();
 
     for &(mi, origin) in &render_models {
@@ -248,7 +249,9 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                 Some(m) if m.shader.contains("water") => {
                     let nt = m.normalmap.as_deref().map(|b| tc.get(b)).unwrap_or(0);
                     let fc = m.fogcolor.unwrap_or([0.02, 0.04, 0.05]);
-                    water_fog.insert(nt, [fc[0], fc[1], fc[2], m.fogend.unwrap_or(256.0), m.fogstart.unwrap_or(0.0), m.refractamount.unwrap_or(1.0), m.reflectamount.unwrap_or(1.0), 0.0]);
+                    let s1 = m.scroll1.unwrap_or([0.0; 2]);
+                    let s2 = m.scroll2.unwrap_or([0.0; 2]);
+                    water_fog.insert(nt, [fc[0], fc[1], fc[2], m.fogend.unwrap_or(256.0), m.fogstart.unwrap_or(0.0), m.refractamount.unwrap_or(0.0), m.reflectamount.unwrap_or(0.8), 0.0, s1[0], s1[1], s2[0], s2[1]]);
                     (nt, u32::MAX, MAT_WATER)
                 }
                 Some(m) => {
@@ -585,8 +588,8 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
     let mut draws = Vec::new();
     for k in keys {
         let idx = &batches[&k];
-        let wf = if k.2 & MAT_WATER != 0 { water_fog.get(&k.0).copied().unwrap_or([0.02, 0.04, 0.05, 256.0, 0.0, 1.0, 1.0, 0.0]) } else { [0.0; 8] };
-        draws.push(Draw { first: indices.len() as u32, count: idx.len() as u32, tex: k.0, tex2: k.1, flags: k.2, fog: [wf[0], wf[1], wf[2], wf[3]], water: [wf[4], wf[5], wf[6], wf[7]] });
+        let wf = if k.2 & MAT_WATER != 0 { water_fog.get(&k.0).copied().unwrap_or([0.02, 0.04, 0.05, 256.0, 0.0, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0]) } else { [0.0; 12] };
+        draws.push(Draw { first: indices.len() as u32, count: idx.len() as u32, tex: k.0, tex2: k.1, flags: k.2, fog: [wf[0], wf[1], wf[2], wf[3]], water: [wf[4], wf[5], wf[6], wf[7]], scroll: [wf[8], wf[9], wf[10], wf[11]] });
         indices.extend_from_slice(idx);
     }
 

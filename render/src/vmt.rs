@@ -86,6 +86,8 @@ pub struct Material {
     pub fogstart: Option<f32>,
     pub refractamount: Option<f32>,
     pub reflectamount: Option<f32>,
+    pub scroll1: Option<[f32; 2]>,
+    pub scroll2: Option<[f32; 2]>,
 }
 
 fn get<'a>(b: &'a [(String, Kv)], k: &str) -> Option<&'a str> {
@@ -93,6 +95,19 @@ fn get<'a>(b: &'a [(String, Kv)], k: &str) -> Option<&'a str> {
         Kv::Str(s) if kk == k => Some(s.as_str()),
         _ => None,
     })
+}
+
+fn vec2(s: &str) -> Option<[f32; 2]> {
+    let v: Vec<f32> = s
+        .trim_matches(|c| c == '[' || c == ']' || c == '{' || c == '}' || c == ' ')
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    if v.len() >= 2 {
+        Some([v[0], v[1]])
+    } else {
+        None
+    }
 }
 
 fn flag(b: &[(String, Kv)], k: &str) -> bool {
@@ -189,5 +204,7 @@ pub fn load(fs: &GameFs, name: &str) -> Option<Material> {
         fogstart: get(&b, "$fogstart").and_then(|s| s.trim().parse().ok()),
         refractamount: get(&b, "$refractamount").and_then(|s| s.trim().parse().ok()),
         reflectamount: get(&b, "$reflectamount").and_then(|s| s.trim().parse().ok()),
+        scroll1: get(&b, "$scroll1").and_then(vec2),
+        scroll2: get(&b, "$scroll2").and_then(vec2),
     })
 }
