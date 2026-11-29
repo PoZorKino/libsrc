@@ -107,6 +107,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
             } else {
                 color = albedo * textureSampleLevel(lm_full, samp_clamp, lmuv, 0.0).rgb;
             }
+            color = mix(color, frame.sky_fog_color.rgb, lmv.w);
         } else {
             var baked = vec3f(0.0);
             var indirect = vec3f(0.0);

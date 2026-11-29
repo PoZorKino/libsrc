@@ -86,6 +86,7 @@ pub struct World {
     pub sky_faces: Option<[u32; 6]>,
     pub skypaint: Option<SkyPaint>,
     pub sky_cam: Option<(Vec3, f32)>,
+    pub sky_fog: Option<([f32; 3], [f32; 3])>,
     pub spawn: (Vec3, f32),
     pub mins: Vec3,
     pub maxs: Vec3,
@@ -283,6 +284,18 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                 flags |= MAT_SKYBOX;
             }
             let key = (key.0, key.1, flags);
+            if in_skybox && std::env::var("SRCRENDER_SKYDBG").is_ok() {
+                let vv = bsp.face_verts(f);
+                let mut mn = [f32::MAX; 3];
+                let mut mx = [f32::MIN; 3];
+                for p in &vv {
+                    for k in 0..3 {
+                        mn[k] = mn[k].min(p[k]);
+                        mx[k] = mx[k].max(p[k]);
+                    }
+                }
+                eprintln!("skyface {} flags {:x} disp {} {:?} {:?}", lname, ti.flags, f.dispinfo, mn, mx);
+            }
 
             let verts = bsp.face_verts(f);
             if verts.len() < 3 {
@@ -450,6 +463,9 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         let rot = mdl::angle_matrix(*angles);
         let org = Vec3::from(*origin);
         let in_sky = sky_area > 0 && bsp.leaf_at(*origin).map(|l| bsp.leafs[l].area == sky_area).unwrap_or(false);
+        if in_sky && std::env::var("SRCRENDER_SKYDBG").is_ok() {
+            eprintln!("skyprop {} at {:?} ang {:?} scale {}", key, origin, angles, scale);
+        }
         let lo: [f32; 3] = match light_o {
             Some(l) => *l,
             None => (org + rot * (model.illum * *scale)).into(),
@@ -691,6 +707,18 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
             let sc = e.get("scale").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(16.0).max(1.0);
             Some((Vec3::from(o), sc))
         });
+    let sky_fog = bsp
+        .entities
+        .iter()
+        .find(|e| e.get("classname").map(|c| c == "sky_camera").unwrap_or(false))
+        .filter(|e| e.get("fogenable").map(|v| v.trim() == "1").unwrap_or(false))
+        .map(|e| {
+            let f = |k: &str, d: f32| e.get(k).and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(d);
+            let c = e.get("fogcolor").and_then(|s| parse_vec3(s)).unwrap_or([128.0; 3]);
+            let lin = |v: f32| (v / 255.0).powf(2.2);
+            let maxd = f("fogmaxdensity", 1.0);
+            ([lin(c[0]), lin(c[1]), lin(c[2])], [f("fogstart", 0.0), f("fogend", 10000.0).max(1.0), if maxd > 0.0 { maxd } else { 1.0 }])
+        });
     let mut spawn = (Vec3::new(0.0, 0.0, 64.0), 0.0);
     for e in &bsp.entities {
         let cls = e.get("classname").map(|s| s.as_str()).unwrap_or("");
@@ -752,6 +780,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         sky_faces,
         skypaint,
         sky_cam,
+        sky_fog,
         spawn,
         mins: if gmin.x <= gmax.x { gmin } else { Vec3::from(m0.mins) },
         maxs: if gmin.x <= gmax.x { gmax } else { Vec3::from(m0.maxs) },

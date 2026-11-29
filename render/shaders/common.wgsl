@@ -22,6 +22,8 @@ struct Frame {
     sp3: vec4f,
     sp4: vec4f,
     extra: vec4u,
+    sky_fog: vec4f,
+    sky_fog_color: vec4f,
 }
 
 struct Light {
@@ -498,7 +500,11 @@ fn sky_sample(d: vec3f) -> vec3f {
             uv = vec2f(-d.y, -d.x) / a.z;
         }
     }
-    let t = uv * 0.5 + 0.5;
+    var t = uv * 0.5 + 0.5;
+    let dims = vec2f(textureDimensions(mat_tex[idx]));
+    if (a.z < max(a.x, a.y) && dims.y < dims.x) {
+        t.y = min(t.y * dims.x / dims.y, 1.0);
+    }
     return textureSampleLevel(mat_tex[idx], samp_clamp, t, 0.0).rgb;
 }
 

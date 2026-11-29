@@ -48,6 +48,8 @@ struct FrameUbo {
     sp3: Vec4,
     sp4: Vec4,
     extra: [u32; 4],
+    sky_fog: Vec4,
+    sky_fog_color: Vec4,
 }
 
 #[repr(C)]
@@ -226,6 +228,7 @@ pub struct Renderer {
     skypaint: Option<crate::world::SkyPaint>,
     start: std::time::Instant,
     sky_cam: Option<(Vec3, f32)>,
+    sky_fog: Option<([f32; 3], [f32; 3])>,
     pub capture_ui: bool,
     free_layers: Vec<u32>,
     free_cubes: Vec<u32>,
@@ -385,7 +388,7 @@ impl Renderer {
         let mut textures = Vec::new();
         for t in &world.textures {
             let fmt = match t.format {
-                TexFormat::Bc1 => vk::Format::BC1_RGB_SRGB_BLOCK,
+                TexFormat::Bc1 => vk::Format::BC1_RGBA_SRGB_BLOCK,
                 TexFormat::Bc1a => vk::Format::BC1_RGBA_SRGB_BLOCK,
                 TexFormat::Bc2 => vk::Format::BC2_SRGB_BLOCK,
                 TexFormat::Bc3 => vk::Format::BC3_SRGB_BLOCK,
@@ -853,6 +856,7 @@ impl Renderer {
             skypaint: world.skypaint,
             start: std::time::Instant::now(),
             sky_cam: world.sky_cam,
+            sky_fog: world.sky_fog,
             capture_ui: false,
             free_layers,
             free_cubes,
@@ -1166,6 +1170,8 @@ impl Renderer {
             sp2: self.skypaint.map(|s| s.dusk.extend(s.starscale)).unwrap_or(Vec4::ZERO),
             sp3: self.skypaint.map(|s| s.sunnormal.extend(s.sunsize)).unwrap_or(Vec4::ZERO),
             sp4: self.skypaint.map(|s| s.suncolor.extend(s.starfade)).unwrap_or(Vec4::ZERO),
+            sky_fog: self.sky_fog.map(|f| Vec4::new(f.1[0], f.1[1], f.1[2], 1.0)).unwrap_or(Vec4::ZERO),
+            sky_fog_color: self.sky_fog.map(|f| Vec3::from(f.0).extend(0.0)).unwrap_or(Vec4::ZERO),
             extra: [self.lights.iter().position(|l| l.kind == LightKind::Sun).map(|i| i as u32).unwrap_or(u32::MAX), 0, 0, 0],
         };
         self.frame_buf.write(0, &[ubo]);
@@ -1251,8 +1257,8 @@ impl Renderer {
             for pass in 0..2 {
                 let (pvp, max_d) = if pass == 0 {
                     match sky_vp {
-                        Some(m) => (m, 1e-6f32),
-                        None => continue,
+                        Some(m) if std::env::var("SRCRENDER_NOSKY3D").is_err() => (m, 1e-6f32),
+                        _ => continue,
                     }
                 } else {
                     (vp, 1.0f32)
@@ -1261,6 +1267,9 @@ impl Renderer {
                 for dr in &self.draws {
                     let is_sky = dr.2[2] & crate::world::MAT_SKYBOX != 0;
                     if is_sky != (pass == 0) {
+                        continue;
+                    }
+                    if pass == 1 && std::env::var("SRCRENDER_SKYONLY").is_ok() {
                         continue;
                     }
                     let mut pc = [0u8; 80];

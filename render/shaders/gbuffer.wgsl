@@ -23,6 +23,7 @@ struct VOut {
     @location(1) uv: vec2f,
     @location(2) lmuv: vec2f,
     @location(3) alpha: f32,
+    @location(4) vdepth: f32,
 }
 
 struct GOut {
@@ -39,6 +40,7 @@ fn vs(v: VIn) -> VOut {
     o.uv = v.uv;
     o.lmuv = v.lmuv;
     o.alpha = v.alpha;
+    o.vdepth = o.clip.w;
     return o;
 }
 
@@ -58,6 +60,10 @@ fn fs(i: VOut) -> GOut {
     var o: GOut;
     o.albedo = vec4f(c.rgb, 1.0);
     o.normal = vec4f(normalize(i.normal), f32(gpc.flags));
-    o.lmuv = vec4f(i.lmuv, i.alpha, 0.0);
+    var fogf = 0.0;
+    if ((gpc.flags & 8u) != 0u && frame.sky_fog.w > 0.5) {
+        fogf = saturate((i.vdepth - frame.sky_fog.x) / max(frame.sky_fog.y - frame.sky_fog.x, 1.0)) * frame.sky_fog.z;
+    }
+    o.lmuv = vec4f(i.lmuv, i.alpha, fogf);
     return o;
 }

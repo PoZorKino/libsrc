@@ -47,7 +47,7 @@ fn fs(i: WOut) -> @location(0) vec4f {
     let n1 = textureSample(mat_tex[wpc.tex.x], samp_wrap, i.uv * 1.0 + t * vec2f(0.021, 0.013)).rg;
     let n2 = textureSample(mat_tex[wpc.tex.x], samp_wrap, i.uv * 1.63 - t * vec2f(0.017, 0.026)).rg;
     let tn = ((to_gamma(n1) * 2.0 - 1.0) + (to_gamma(n2) * 2.0 - 1.0)) * 0.5;
-    let n = normalize(vec3f(tn * wpc.prm.y, 1.0));
+    let n = normalize(vec3f(tn * wpc.prm.y * 0.6, 1.0));
     let v = normalize(frame.cam_pos.xyz - i.wp);
 
     let suv = i.clip.xy * frame.screen.zw;
@@ -67,30 +67,56 @@ fn fs(i: WOut) -> @location(0) vec4f {
     refr = mix(refr, wpc.fog.rgb * frame.sky_ambient.w, absorb);
 
     let r = reflect(-v, n);
-    var sky = sky_color(normalize(vec3f(r.xy, max(r.z, 0.02)))) * frame.sky_ambient.w;
+    let sky = sky_color(normalize(vec3f(r.xy, max(r.z, 0.12)))) * frame.sky_ambient.w;
     var refl = sky;
-    var ts = 12.0;
-    for (var k = 0; k < 40; k++) {
-        let q = i.wp + r * ts;
-        let c = frame.view_proj * vec4f(q, 1.0);
+    var ts = 8.0;
+    var prev = 0.0;
+    var hit = false;
+    var huv = vec2f(0.0);
+    for (var k = 0; k < 48; k++) {
+        let c = frame.view_proj * vec4f(i.wp + r * ts, 1.0);
         if (c.w <= 0.0) {
             break;
         }
-        let nd = c.xyz / c.w;
-        let quv = nd.xy * 0.5 + 0.5;
+        let quv = (c.xy / c.w) * 0.5 + 0.5;
         if (any(quv < vec2f(0.0)) || any(quv > vec2f(1.0))) {
             break;
         }
         let sd = depth_px(quv);
-        let lin_r = c.w;
         let lin_sc = select(1e9, near / sd, sd > 0.0);
-        if (lin_r > lin_sc && lin_r - lin_sc < max(ts * 0.35, 24.0)) {
-            let edge = min(min(quv.x, 1.0 - quv.x), min(quv.y, 1.0 - quv.y));
-            let fade = saturate(edge * 10.0);
-            refl = mix(sky, textureSampleLevel(hdr_copy, samp_clamp, quv, 0.0).rgb, fade);
+        if (c.w > lin_sc) {
+            var a = prev;
+            var b = ts;
+            for (var m = 0; m < 6; m++) {
+                let mid = (a + b) * 0.5;
+                let cm = frame.view_proj * vec4f(i.wp + r * mid, 1.0);
+                let um = (cm.xy / cm.w) * 0.5 + 0.5;
+                let dm = depth_px(um);
+                let lm = select(1e9, near / dm, dm > 0.0);
+                if (cm.w > lm) {
+                    b = mid;
+                } else {
+                    a = mid;
+                }
+            }
+            let cb = frame.view_proj * vec4f(i.wp + r * b, 1.0);
+            let ub = (cb.xy / cb.w) * 0.5 + 0.5;
+            let db = depth_px(ub);
+            let lb = select(1e9, near / db, db > 0.0);
+            if (cb.w - lb < max(b * 0.08, 16.0)) {
+                hit = true;
+                huv = ub;
+            }
             break;
         }
-        ts *= 1.13;
+        prev = ts;
+        ts *= 1.12;
+    }
+    if (hit) {
+        let wob = tn * 0.035 * saturate(300.0 / lin_s + 0.15);
+        let edge = min(min(huv.x, 1.0 - huv.x), min(huv.y, 1.0 - huv.y));
+        let fade = saturate(edge * 8.0);
+        refl = mix(sky, textureSampleLevel(hdr_copy, samp_clamp, huv + wob, 0.0).rgb, fade);
     }
     refl *= wpc.prm.z;
 
