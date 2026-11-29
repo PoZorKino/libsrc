@@ -1,0 +1,372 @@
+use anyhow::{bail, Result};
+use std::collections::HashMap;
+
+pub const SURF_SKY2D: i32 = 0x2;
+pub const SURF_SKY: i32 = 0x4;
+pub const SURF_WARP: i32 = 0x8;
+pub const SURF_TRANS: i32 = 0x10;
+pub const SURF_NODRAW: i32 = 0x80;
+pub const SURF_HINT: i32 = 0x100;
+pub const SURF_SKIP: i32 = 0x200;
+pub const SURF_NOLIGHT: i32 = 0x400;
+pub const SURF_BUMPLIGHT: i32 = 0x800;
+
+pub fn rd_f32(b: &[u8], o: usize) -> f32 {
+    f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+pub fn rd_i32(b: &[u8], o: usize) -> i32 {
+    i32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+pub fn rd_u32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+pub fn rd_u16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+}
+pub fn rd_i16(b: &[u8], o: usize) -> i16 {
+    i16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+}
+pub fn rd_vec3(b: &[u8], o: usize) -> [f32; 3] {
+    [rd_f32(b, o), rd_f32(b, o + 4), rd_f32(b, o + 8)]
+}
+
+pub type Entity = HashMap<String, String>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct TexInfo {
+    pub tex_vecs: [[f32; 4]; 2],
+    pub lm_vecs: [[f32; 4]; 2],
+    pub flags: i32,
+    pub texdata: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TexData {
+    pub reflectivity: [f32; 3],
+    pub name_id: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Face {
+    pub plane: u16,
+    pub side: u8,
+    pub first_edge: i32,
+    pub num_edges: i16,
+    pub texinfo: i16,
+    pub dispinfo: i16,
+    pub styles: [u8; 4],
+    pub lightofs: i32,
+    pub lm_mins: [i32; 2],
+    pub lm_size: [i32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Model {
+    pub mins: [f32; 3],
+    pub maxs: [f32; 3],
+    pub origin: [f32; 3],
+    pub first_face: i32,
+    pub num_faces: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Plane {
+    pub normal: [f32; 3],
+    pub dist: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WorldLight {
+    pub origin: [f32; 3],
+    pub intensity: [f32; 3],
+    pub normal: [f32; 3],
+    pub cluster: i32,
+    pub kind: i32,
+    pub style: i32,
+    pub stopdot: f32,
+    pub stopdot2: f32,
+    pub exponent: f32,
+    pub radius: f32,
+    pub constant: f32,
+    pub linear: f32,
+    pub quadratic: f32,
+    pub flags: i32,
+    pub texinfo: i32,
+    pub owner: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DispInfo {
+    pub start: [f32; 3],
+    pub vert_start: i32,
+    pub power: i32,
+    pub map_face: u16,
+    pub lm_alpha_start: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DispVert {
+    pub vec: [f32; 3],
+    pub dist: f32,
+    pub alpha: f32,
+}
+
+pub struct Bsp {
+    pub version: i32,
+    pub entities: Vec<Entity>,
+    pub planes: Vec<Plane>,
+    pub vertices: Vec<[f32; 3]>,
+    pub edges: Vec<[u16; 2]>,
+    pub surfedges: Vec<i32>,
+    pub texinfos: Vec<TexInfo>,
+    pub texdatas: Vec<TexData>,
+    pub texnames: Vec<String>,
+    pub faces: Vec<Face>,
+    pub lighting: Vec<u8>,
+    pub hdr: bool,
+    pub models: Vec<Model>,
+    pub worldlights: Vec<WorldLight>,
+    pub dispinfos: Vec<DispInfo>,
+    pub dispverts: Vec<DispVert>,
+    pub pakfile: Vec<u8>,
+}
+
+struct Lumps<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> Lumps<'a> {
+    fn get(&self, i: usize) -> &'a [u8] {
+        let o = 8 + i * 16;
+        let ofs = rd_i32(self.data, o) as usize;
+        let len = rd_i32(self.data, o + 4) as usize;
+        if len == 0 || ofs + len > self.data.len() {
+            return &[];
+        }
+        &self.data[ofs..ofs + len]
+    }
+    fn version(&self, i: usize) -> i32 {
+        rd_i32(self.data, 8 + i * 16 + 8)
+    }
+}
+
+fn parse_entities(text: &str) -> Vec<Entity> {
+    let mut out = Vec::new();
+    let mut cur: Option<Entity> = None;
+    let mut key: Option<String> = None;
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'{' => {
+                cur = Some(HashMap::new());
+                i += 1;
+            }
+            b'}' => {
+                if let Some(e) = cur.take() {
+                    out.push(e);
+                }
+                i += 1;
+            }
+            b'"' => {
+                let s = i + 1;
+                let mut e = s;
+                while e < b.len() && b[e] != b'"' {
+                    e += 1;
+                }
+                let tok = String::from_utf8_lossy(&b[s..e]).into_owned();
+                i = e + 1;
+                if let Some(k) = key.take() {
+                    if let Some(c) = cur.as_mut() {
+                        c.entry(k).or_insert(tok);
+                    }
+                } else {
+                    key = Some(tok);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+fn chunks<T>(b: &[u8], size: usize, f: impl Fn(&[u8]) -> T) -> Vec<T> {
+    b.chunks_exact(size).map(f).collect()
+}
+
+impl Bsp {
+    pub fn load(data: &[u8]) -> Result<Bsp> {
+        if data.len() < 1036 || &data[0..4] != b"VBSP" {
+            bail!("not a VBSP file");
+        }
+        let version = rd_i32(data, 4);
+        let l = Lumps { data };
+
+        let ent_text = String::from_utf8_lossy(l.get(0)).into_owned();
+        let entities = parse_entities(&ent_text);
+
+        let planes = chunks(l.get(1), 20, |c| Plane { normal: rd_vec3(c, 0), dist: rd_f32(c, 12) });
+        let texdatas = chunks(l.get(2), 32, |c| TexData {
+            reflectivity: rd_vec3(c, 0),
+            name_id: rd_i32(c, 12),
+            width: rd_i32(c, 16),
+            height: rd_i32(c, 20),
+        });
+        let vertices = chunks(l.get(3), 12, |c| rd_vec3(c, 0));
+        let texinfos = chunks(l.get(6), 72, |c| {
+            let mut tv = [[0f32; 4]; 2];
+            let mut lv = [[0f32; 4]; 2];
+            for a in 0..2 {
+                for k in 0..4 {
+                    tv[a][k] = rd_f32(c, (a * 4 + k) * 4);
+                    lv[a][k] = rd_f32(c, 32 + (a * 4 + k) * 4);
+                }
+            }
+            TexInfo { tex_vecs: tv, lm_vecs: lv, flags: rd_i32(c, 64), texdata: rd_i32(c, 68) }
+        });
+        let parse_faces = |b: &[u8]| {
+            chunks(b, 56, |c| Face {
+                plane: rd_u16(c, 0),
+                side: c[2],
+                first_edge: rd_i32(c, 4),
+                num_edges: rd_i16(c, 8),
+                texinfo: rd_i16(c, 10),
+                dispinfo: rd_i16(c, 12),
+                styles: [c[16], c[17], c[18], c[19]],
+                lightofs: rd_i32(c, 20),
+                lm_mins: [rd_i32(c, 28), rd_i32(c, 32)],
+                lm_size: [rd_i32(c, 36), rd_i32(c, 40)],
+            })
+        };
+        let ldr_faces = parse_faces(l.get(7));
+        let hdr_faces = parse_faces(l.get(58));
+        let ldr_light = l.get(8);
+        let hdr_light = l.get(53);
+        let (faces, lighting, hdr) = if !hdr_light.is_empty() && !hdr_faces.is_empty() {
+            (hdr_faces, hdr_light.to_vec(), true)
+        } else if !ldr_light.is_empty() {
+            (ldr_faces, ldr_light.to_vec(), false)
+        } else {
+            (ldr_faces, hdr_light.to_vec(), true)
+        };
+
+        let edges = chunks(l.get(12), 4, |c| [rd_u16(c, 0), rd_u16(c, 2)]);
+        let surfedges = chunks(l.get(13), 4, |c| rd_i32(c, 0));
+        let models = chunks(l.get(14), 48, |c| Model {
+            mins: rd_vec3(c, 0),
+            maxs: rd_vec3(c, 12),
+            origin: rd_vec3(c, 24),
+            first_face: rd_i32(c, 40),
+            num_faces: rd_i32(c, 44),
+        });
+
+        let wl_lump = if hdr && !l.get(54).is_empty() { 54 } else { 15 };
+        let wl_ver = l.version(wl_lump);
+        let wl_size = if wl_ver >= 1 { 100 } else { 88 };
+        let shift = if wl_ver >= 1 { 12 } else { 0 };
+        let worldlights = chunks(l.get(wl_lump), wl_size, |c| WorldLight {
+            origin: rd_vec3(c, 0),
+            intensity: rd_vec3(c, 12),
+            normal: rd_vec3(c, 24),
+            cluster: rd_i32(c, 36 + shift),
+            kind: rd_i32(c, 40 + shift),
+            style: rd_i32(c, 44 + shift),
+            stopdot: rd_f32(c, 48 + shift),
+            stopdot2: rd_f32(c, 52 + shift),
+            exponent: rd_f32(c, 56 + shift),
+            radius: rd_f32(c, 60 + shift),
+            constant: rd_f32(c, 64 + shift),
+            linear: rd_f32(c, 68 + shift),
+            quadratic: rd_f32(c, 72 + shift),
+            flags: rd_i32(c, 76 + shift),
+            texinfo: rd_i32(c, 80 + shift),
+            owner: rd_i32(c, 84 + shift),
+        });
+
+        let dispinfos = chunks(l.get(26), 176, |c| DispInfo {
+            start: rd_vec3(c, 0),
+            vert_start: rd_i32(c, 12),
+            power: rd_i32(c, 20),
+            map_face: rd_u16(c, 36),
+            lm_alpha_start: rd_i32(c, 40),
+        });
+        let dispverts = chunks(l.get(33), 20, |c| DispVert {
+            vec: rd_vec3(c, 0),
+            dist: rd_f32(c, 12),
+            alpha: rd_f32(c, 16),
+        });
+
+        let strdata = l.get(43);
+        let strtab = chunks(l.get(44), 4, |c| rd_i32(c, 0));
+        let texnames = strtab
+            .iter()
+            .map(|&o| {
+                let o = o as usize;
+                let mut e = o;
+                while e < strdata.len() && strdata[e] != 0 {
+                    e += 1;
+                }
+                String::from_utf8_lossy(&strdata[o.min(strdata.len())..e]).into_owned()
+            })
+            .collect();
+
+        Ok(Bsp {
+            version,
+            entities,
+            planes,
+            vertices,
+            edges,
+            surfedges,
+            texinfos,
+            texdatas,
+            texnames,
+            faces,
+            lighting,
+            hdr,
+            models,
+            worldlights,
+            dispinfos,
+            dispverts,
+            pakfile: l.get(40).to_vec(),
+        })
+    }
+
+    pub fn face_verts(&self, f: &Face) -> Vec<[f32; 3]> {
+        (0..f.num_edges as i32)
+            .map(|i| {
+                let e = self.surfedges[(f.first_edge + i) as usize];
+                let v = if e >= 0 {
+                    self.edges[e as usize][0]
+                } else {
+                    self.edges[(-e) as usize][1]
+                };
+                self.vertices[v as usize]
+            })
+            .collect()
+    }
+
+    pub fn texname(&self, ti: &TexInfo) -> &str {
+        if ti.texdata < 0 {
+            return "";
+        }
+        let td = &self.texdatas[ti.texdata as usize];
+        self.texnames.get(td.name_id as usize).map(|s| s.as_str()).unwrap_or("")
+    }
+
+    pub fn luxel(&self, ofs: usize) -> [f32; 3] {
+        let b = &self.lighting[ofs..ofs + 4];
+        let s = 2f32.powi(b[3] as i8 as i32) / 255.0;
+        [b[0] as f32 * s, b[1] as f32 * s, b[2] as f32 * s]
+    }
+}
+
+pub fn parse_vec3(s: &str) -> Option<[f32; 3]> {
+    let v: Vec<f32> = s.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+    if v.len() >= 3 {
+        Some([v[0], v[1], v[2]])
+    } else {
+        None
+    }
+}

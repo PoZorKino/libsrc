@@ -1,0 +1,1138 @@
+use crate::vkctx::{Buffer, Ctx, Image, ImageDesc};
+use crate::vtf::TexFormat;
+use crate::world::{LightKind, World};
+use anyhow::Result;
+use ash::vk;
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3, Vec4};
+use gpu_allocator::MemoryLocation;
+use std::ffi::CStr;
+
+pub const NEAR: f32 = 4.0;
+const SHADOW_RES: u32 = 2048;
+const CUBE_RES: u32 = 1024;
+const MAX_SPOTS: usize = 24;
+const MAX_CUBES: usize = 24;
+const CASCADES: usize = 4;
+const VOL_DIMS: [u32; 3] = [160, 90, 128];
+
+const COLOR_FMT_ALBEDO: vk::Format = vk::Format::R8G8B8A8_SRGB;
+const COLOR_FMT_NORMAL: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+const COLOR_FMT_LMUV: vk::Format = vk::Format::R32G32_SFLOAT;
+const DEPTH_FMT: vk::Format = vk::Format::D32_SFLOAT;
+const HDR_FMT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FrameUbo {
+    view_proj: Mat4,
+    inv_view_proj: Mat4,
+    prev_view_proj: Mat4,
+    view: Mat4,
+    cam_pos: Vec4,
+    cam_fwd: Vec4,
+    screen: Vec4,
+    params: Vec4,
+    vol: Vec4,
+    counts: [u32; 4],
+    cascade_splits: Vec4,
+    fog_color: Vec4,
+    shadow_params: Vec4,
+    sky_ambient: Vec4,
+    fog_height: Vec4,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuLight {
+    pos: [f32; 3],
+    kind: u32,
+    color: [f32; 3],
+    range: f32,
+    dir: [f32; 3],
+    exponent: f32,
+    atten: [f32; 3],
+    shadow: i32,
+    cone: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+pub struct Camera {
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub fov_y: f32,
+}
+
+impl Camera {
+    pub fn forward(&self) -> Vec3 {
+        let (y, p) = (self.yaw.to_radians(), self.pitch.to_radians());
+        Vec3::new(p.cos() * y.cos(), p.cos() * y.sin(), p.sin())
+    }
+    pub fn right(&self) -> Vec3 {
+        self.forward().cross(Vec3::Z).normalize_or(Vec3::X)
+    }
+    pub fn view(&self) -> Mat4 {
+        Mat4::look_to_rh(self.pos, self.forward(), Vec3::Z)
+    }
+    pub fn proj(&self, aspect: f32) -> Mat4 {
+        let mut p = Mat4::perspective_infinite_reverse_rh(self.fov_y.to_radians(), aspect, NEAR);
+        p.y_axis.y *= -1.0;
+        p
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Params {
+    pub mode: u32,
+    pub exposure: f32,
+    pub indirect_scale: f32,
+    pub fog: bool,
+    pub fog_density: f32,
+    pub fog_g: f32,
+    pub fog_ambient: f32,
+    pub shadows: bool,
+    pub light_size: f32,
+    pub sun_angle: f32,
+    pub ambient: f32,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Params {
+            mode: 2,
+            exposure: 1.0,
+            indirect_scale: 0.3,
+            fog: true,
+            fog_density: 0.0006,
+            fog_g: 0.55,
+            fog_ambient: 0.15,
+            shadows: true,
+            light_size: 6.0,
+            sun_angle: 0.01,
+            ambient: 0.02,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    None,
+    Layer(u32),
+    Cube(u32),
+    Sun(u32),
+}
+
+struct Targets {
+    w: u32,
+    h: u32,
+    albedo: Image,
+    normal: Image,
+    lmuv: Image,
+    depth: Image,
+    hdr: Image,
+}
+
+pub struct Renderer {
+    pub ctx: Ctx,
+    set_layouts: [vk::DescriptorSetLayout; 2],
+    layout: vk::PipelineLayout,
+    pool: vk::DescriptorPool,
+    sets0: [vk::DescriptorSet; 2],
+    set1: vk::DescriptorSet,
+    p_shadow: vk::Pipeline,
+    p_gbuffer: vk::Pipeline,
+    p_inject: vk::Pipeline,
+    p_integrate: vk::Pipeline,
+    p_lighting: vk::Pipeline,
+    p_tonemap: vk::Pipeline,
+    vbuf: Buffer,
+    ibuf: Buffer,
+    index_count: u32,
+    draws: Vec<(u32, u32, [u32; 4])>,
+    textures: Vec<Image>,
+    lm_full: Image,
+    lm_ind: Image,
+    has_indirect: bool,
+    shadow2d: Image,
+    shadow2d_views: Vec<vk::ImageView>,
+    cube: Image,
+    cube_views: Vec<vk::ImageView>,
+    vols: [Image; 2],
+    integrated: Image,
+    frame_buf: Buffer,
+    light_buf: Buffer,
+    mat_buf: Buffer,
+    samplers: [vk::Sampler; 4],
+    targets: Targets,
+    pub out_format: vk::Format,
+    pub cmd: vk::CommandBuffer,
+    pub fence: vk::Fence,
+    pub lights: Vec<crate::world::Light>,
+    pub dirty: Vec<bool>,
+    slots: Vec<Slot>,
+    sky_ambient: Vec3,
+    scene_center: Vec3,
+    scene_radius: f32,
+    frame_index: u64,
+    prev_view_proj: Mat4,
+}
+
+fn spv(name: &str) -> &'static [u8] {
+    match name {
+        "gbuffer" => include_bytes!(concat!(env!("OUT_DIR"), "/gbuffer.spv")),
+        "shadow" => include_bytes!(concat!(env!("OUT_DIR"), "/shadow.spv")),
+        "volume" => include_bytes!(concat!(env!("OUT_DIR"), "/volume.spv")),
+        "lighting" => include_bytes!(concat!(env!("OUT_DIR"), "/lighting.spv")),
+        "tonemap" => include_bytes!(concat!(env!("OUT_DIR"), "/tonemap.spv")),
+        _ => unreachable!(),
+    }
+}
+
+struct Gfx<'a> {
+    vs: (vk::ShaderModule, &'a CStr),
+    fs: Option<(vk::ShaderModule, &'a CStr)>,
+    colors: &'a [vk::Format],
+    depth: Option<vk::Format>,
+    compare: vk::CompareOp,
+    depth_write: bool,
+    vertex: bool,
+    bias: bool,
+    clamp: bool,
+}
+
+fn gfx_pipeline(ctx: &Ctx, layout: vk::PipelineLayout, g: &Gfx) -> Result<vk::Pipeline> {
+    unsafe {
+        let mut stages = vec![vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(g.vs.0)
+            .name(g.vs.1)];
+        if let Some(fs) = g.fs {
+            stages.push(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(fs.0)
+                    .name(fs.1),
+            );
+        }
+        let binds = [vk::VertexInputBindingDescription { binding: 0, stride: 44, input_rate: vk::VertexInputRate::VERTEX }];
+        let attrs = [
+            vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
+            vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 12 },
+            vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 24 },
+            vk::VertexInputAttributeDescription { location: 3, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 32 },
+            vk::VertexInputAttributeDescription { location: 4, binding: 0, format: vk::Format::R32_SFLOAT, offset: 40 },
+        ];
+        let vi = if g.vertex {
+            vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&binds)
+                .vertex_attribute_descriptions(&attrs)
+        } else {
+            vk::PipelineVertexInputStateCreateInfo::default()
+        };
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let rs = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0)
+            .depth_clamp_enable(g.clamp)
+            .depth_bias_enable(g.bias);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(g.depth.is_some())
+            .depth_write_enable(g.depth_write)
+            .depth_compare_op(g.compare);
+        let blend: Vec<vk::PipelineColorBlendAttachmentState> = g
+            .colors
+            .iter()
+            .map(|_| vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA))
+            .collect();
+        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
+        let mut dyns = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        if g.bias {
+            dyns.push(vk::DynamicState::DEPTH_BIAS);
+        }
+        let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+        let mut rend = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(g.colors)
+            .depth_attachment_format(g.depth.unwrap_or(vk::Format::UNDEFINED));
+        let ci = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vi)
+            .input_assembly_state(&ia)
+            .viewport_state(&vp)
+            .rasterization_state(&rs)
+            .multisample_state(&ms)
+            .depth_stencil_state(&ds)
+            .color_blend_state(&cb)
+            .dynamic_state(&dy)
+            .layout(layout)
+            .push_next(&mut rend);
+        let p = ctx
+            .device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None)
+            .map_err(|e| e.1)?;
+        Ok(p[0])
+    }
+}
+
+fn compute_pipeline(ctx: &Ctx, layout: vk::PipelineLayout, m: vk::ShaderModule, entry: &CStr) -> Result<vk::Pipeline> {
+    unsafe {
+        let ci = vk::ComputePipelineCreateInfo::default()
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(m)
+                    .name(entry),
+            )
+            .layout(layout);
+        let p = ctx
+            .device
+            .create_compute_pipelines(vk::PipelineCache::null(), &[ci], None)
+            .map_err(|e| e.1)?;
+        Ok(p[0])
+    }
+}
+
+fn make_targets(ctx: &Ctx, w: u32, h: u32) -> Result<Targets> {
+    use vk::ImageUsageFlags as U;
+    let t = Targets {
+        w,
+        h,
+        albedo: ctx.image(&ImageDesc::d2(COLOR_FMT_ALBEDO, w, h, U::COLOR_ATTACHMENT | U::SAMPLED), "albedo")?,
+        normal: ctx.image(&ImageDesc::d2(COLOR_FMT_NORMAL, w, h, U::COLOR_ATTACHMENT | U::SAMPLED), "normal")?,
+        lmuv: ctx.image(&ImageDesc::d2(COLOR_FMT_LMUV, w, h, U::COLOR_ATTACHMENT | U::SAMPLED), "lmuv")?,
+        depth: ctx.image(&ImageDesc::d2(DEPTH_FMT, w, h, U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED), "depth")?,
+        hdr: ctx.image(&ImageDesc::d2(HDR_FMT, w, h, U::STORAGE | U::SAMPLED), "hdr")?,
+    };
+    ctx.one_time(|cmd| {
+        ctx.img_barrier(cmd, &t.hdr, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+        for i in [&t.albedo, &t.normal, &t.lmuv, &t.depth] {
+            ctx.img_barrier(cmd, i, vk::ImageLayout::UNDEFINED, vk::ImageLayout::READ_ONLY_OPTIMAL);
+        }
+    })?;
+    Ok(t)
+}
+
+impl Renderer {
+    pub fn new(ctx: Ctx, world: &World, w: u32, h: u32, out_format: vk::Format) -> Result<Renderer> {
+        use vk::ImageUsageFlags as U;
+        let t0 = std::time::Instant::now();
+        let vbuf = ctx.upload_buffer(bytemuck::cast_slice(&world.vertices), vk::BufferUsageFlags::VERTEX_BUFFER, "vb")?;
+        let ibuf = ctx.upload_buffer(bytemuck::cast_slice(&world.indices), vk::BufferUsageFlags::INDEX_BUFFER, "ib")?;
+
+        let mut textures = Vec::new();
+        for t in &world.textures {
+            let fmt = match t.format {
+                TexFormat::Bc1 => vk::Format::BC1_RGB_SRGB_BLOCK,
+                TexFormat::Bc1a => vk::Format::BC1_RGBA_SRGB_BLOCK,
+                TexFormat::Bc2 => vk::Format::BC2_SRGB_BLOCK,
+                TexFormat::Bc3 => vk::Format::BC3_SRGB_BLOCK,
+                TexFormat::Rgba8 => vk::Format::R8G8B8A8_SRGB,
+            };
+            let mut d = ImageDesc::d2(fmt, t.width, t.height, U::SAMPLED | U::TRANSFER_DST);
+            d.mips = t.mips.len() as u32;
+            textures.push(ctx.image(&d, "tex")?);
+        }
+        let items: Vec<(&Image, Vec<&[u8]>)> = textures
+            .iter()
+            .zip(world.textures.iter())
+            .map(|(i, t)| (i, t.mips.iter().map(|m| m.as_slice()).collect()))
+            .collect();
+        ctx.upload_images(&items)?;
+
+        let (lw, lh) = world.lm_size;
+        let lm_full = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, lw, lh, U::SAMPLED | U::TRANSFER_DST), "lm")?;
+        let lm_ind = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, lw, lh, U::SAMPLED | U::TRANSFER_DST), "lmi")?;
+        let ind_data = world.lm_indirect.as_ref().unwrap_or(&world.lm_full);
+        ctx.upload_images(&[
+            (&lm_full, vec![bytemuck::cast_slice(&world.lm_full)]),
+            (&lm_ind, vec![bytemuck::cast_slice(ind_data)]),
+        ])?;
+
+        let mut slots = vec![Slot::None; world.lights.len()];
+        let mut order: Vec<usize> = (0..world.lights.len()).collect();
+        order.sort_by(|&a, &b| {
+            world.lights[b].color.max_element().partial_cmp(&world.lights[a].color.max_element()).unwrap()
+        });
+        let mut n_layers = 0u32;
+        let mut n_cubes = 0u32;
+        let mut have_sun = false;
+        for &i in &order {
+            let l = &world.lights[i];
+            if l.kind == LightKind::Sun && !have_sun {
+                have_sun = true;
+                slots[i] = Slot::Sun(0);
+            }
+        }
+        if have_sun {
+            n_layers = CASCADES as u32;
+        }
+        for &i in &order {
+            let l = &world.lights[i];
+            match l.kind {
+                LightKind::Spot if l.stopdot2 > 0.05 => {
+                    if (n_layers as usize) < MAX_SPOTS + CASCADES {
+                        slots[i] = Slot::Layer(n_layers);
+                        n_layers += 1;
+                    }
+                }
+                LightKind::Spot | LightKind::Point | LightKind::Surface => {
+                    if (n_cubes as usize) < MAX_CUBES {
+                        slots[i] = Slot::Cube(n_cubes);
+                        n_cubes += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        eprintln!("shadows: {} 2d layers, {} cubes", n_layers, n_cubes);
+
+        let mut sd = ImageDesc::d2(DEPTH_FMT, SHADOW_RES, SHADOW_RES, U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED);
+        sd.layers = n_layers.max(1);
+        sd.view_type = vk::ImageViewType::TYPE_2D_ARRAY;
+        let shadow2d = ctx.image(&sd, "shadow2d")?;
+        let shadow2d_views = (0..sd.layers)
+            .map(|i| ctx.view(&shadow2d, vk::ImageViewType::TYPE_2D, i, 1))
+            .collect::<Result<Vec<_>>>()?;
+        let mut cd = ImageDesc::d2(DEPTH_FMT, CUBE_RES, CUBE_RES, U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED);
+        cd.layers = 6 * n_cubes.max(1);
+        cd.cube = true;
+        cd.view_type = vk::ImageViewType::CUBE_ARRAY;
+        let cube = ctx.image(&cd, "cube")?;
+        let cube_views = (0..cd.layers)
+            .map(|i| ctx.view(&cube, vk::ImageViewType::TYPE_2D, i, 1))
+            .collect::<Result<Vec<_>>>()?;
+
+        let vol_desc = |name| {
+            let mut d = ImageDesc::d2(HDR_FMT, VOL_DIMS[0], VOL_DIMS[1], U::STORAGE | U::SAMPLED | U::TRANSFER_DST);
+            d.extent.depth = VOL_DIMS[2];
+            d.view_type = vk::ImageViewType::TYPE_3D;
+            ctx.image(&d, name)
+        };
+        let vols = [vol_desc("vol0")?, vol_desc("vol1")?];
+        let integrated = vol_desc("volint")?;
+
+        ctx.one_time(|cmd| unsafe {
+            ctx.img_barrier(cmd, &shadow2d, vk::ImageLayout::UNDEFINED, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
+            ctx.img_barrier(cmd, &cube, vk::ImageLayout::UNDEFINED, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
+            let one = vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 };
+            let dr = [vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: vk::REMAINING_ARRAY_LAYERS,
+            }];
+            ctx.img_barrier(cmd, &shadow2d, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            ctx.img_barrier(cmd, &cube, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            ctx.device.cmd_clear_depth_stencil_image(cmd, shadow2d.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &one, &dr);
+            ctx.device.cmd_clear_depth_stencil_image(cmd, cube.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &one, &dr);
+            ctx.img_barrier(cmd, &shadow2d, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::READ_ONLY_OPTIMAL);
+            ctx.img_barrier(cmd, &cube, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::READ_ONLY_OPTIMAL);
+            let cr = [vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            }];
+            for v in [&vols[0], &vols[1], &integrated] {
+                ctx.img_barrier(cmd, v, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+                ctx.device.cmd_clear_color_image(
+                    cmd,
+                    v.image,
+                    vk::ImageLayout::GENERAL,
+                    &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+                    &cr,
+                );
+            }
+        })?;
+
+        let frame_buf = ctx.buffer(
+            std::mem::size_of::<FrameUbo>() as u64,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            MemoryLocation::CpuToGpu,
+            "frame",
+        )?;
+        let light_buf = ctx.buffer(
+            (std::mem::size_of::<GpuLight>() * world.lights.len().max(1)) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+            "lights",
+        )?;
+        let mat_buf = ctx.buffer(
+            64 * (n_layers.max(1) as u64),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+            "mats",
+        )?;
+
+        let samplers = unsafe {
+            let d = &ctx.device;
+            let cmp = d.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .compare_enable(true)
+                    .compare_op(vk::CompareOp::LESS_OR_EQUAL),
+                None,
+            )?;
+            let wrap = d.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::REPEAT)
+                    .address_mode_v(vk::SamplerAddressMode::REPEAT)
+                    .address_mode_w(vk::SamplerAddressMode::REPEAT)
+                    .anisotropy_enable(true)
+                    .max_anisotropy(16.0)
+                    .max_lod(vk::LOD_CLAMP_NONE),
+                None,
+            )?;
+            let point = d.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::NEAREST)
+                    .min_filter(vk::Filter::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )?;
+            let clamp = d.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )?;
+            [cmp, wrap, point, clamp]
+        };
+
+        use vk::DescriptorType as T;
+        let types0 = [
+            T::UNIFORM_BUFFER,
+            T::STORAGE_BUFFER,
+            T::STORAGE_BUFFER,
+            T::SAMPLED_IMAGE,
+            T::SAMPLED_IMAGE,
+            T::SAMPLER,
+            T::SAMPLER,
+            T::SAMPLER,
+            T::SAMPLED_IMAGE,
+            T::SAMPLED_IMAGE,
+            T::SAMPLED_IMAGE,
+            T::SAMPLED_IMAGE,
+            T::SAMPLED_IMAGE,
+            T::SAMPLED_IMAGE,
+            T::STORAGE_IMAGE,
+            T::SAMPLED_IMAGE,
+            T::SAMPLED_IMAGE,
+            T::STORAGE_IMAGE,
+            T::SAMPLED_IMAGE,
+            T::STORAGE_IMAGE,
+            T::SAMPLED_IMAGE,
+            T::SAMPLER,
+        ];
+        let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
+        let (set_layouts, layout, pool, sets0, set1) = unsafe {
+            let b0: Vec<_> = types0
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(i as u32)
+                        .descriptor_type(*t)
+                        .descriptor_count(1)
+                        .stage_flags(all)
+                })
+                .collect();
+            let l0 = ctx
+                .device
+                .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b0), None)?;
+            let ntex = textures.len() as u32;
+            let b1 = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(T::SAMPLED_IMAGE)
+                .descriptor_count(ntex)
+                .stage_flags(all)];
+            let bf = [vk::DescriptorBindingFlags::PARTIALLY_BOUND];
+            let mut fl = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&bf);
+            let l1 = ctx.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&b1).push_next(&mut fl),
+                None,
+            )?;
+            let set_layouts = [l0, l1];
+            let pcr = [vk::PushConstantRange { stage_flags: all, offset: 0, size: 128 }];
+            let layout = ctx.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&pcr),
+                None,
+            )?;
+            let sizes = [
+                vk::DescriptorPoolSize { ty: T::UNIFORM_BUFFER, descriptor_count: 4 },
+                vk::DescriptorPoolSize { ty: T::STORAGE_BUFFER, descriptor_count: 8 },
+                vk::DescriptorPoolSize { ty: T::SAMPLED_IMAGE, descriptor_count: 64 + ntex },
+                vk::DescriptorPoolSize { ty: T::SAMPLER, descriptor_count: 16 },
+                vk::DescriptorPoolSize { ty: T::STORAGE_IMAGE, descriptor_count: 16 },
+            ];
+            let pool = ctx
+                .device
+                .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&sizes), None)?;
+            let s0 = ctx.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[l0, l0]),
+            )?;
+            let s1 = ctx
+                .device
+                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[l1]))?;
+            let infos: Vec<_> = textures
+                .iter()
+                .map(|t| vk::DescriptorImageInfo {
+                    sampler: vk::Sampler::null(),
+                    image_view: t.view,
+                    image_layout: vk::ImageLayout::READ_ONLY_OPTIMAL,
+                })
+                .collect();
+            ctx.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(s1[0])
+                    .dst_binding(0)
+                    .descriptor_type(T::SAMPLED_IMAGE)
+                    .image_info(&infos)],
+                &[],
+            );
+            (set_layouts, layout, pool, [s0[0], s0[1]], s1[0])
+        };
+
+        let m_g = ctx.shader(spv("gbuffer"))?;
+        let m_s = ctx.shader(spv("shadow"))?;
+        let m_v = ctx.shader(spv("volume"))?;
+        let m_l = ctx.shader(spv("lighting"))?;
+        let m_t = ctx.shader(spv("tonemap"))?;
+        let p_shadow = gfx_pipeline(
+            &ctx,
+            layout,
+            &Gfx {
+                vs: (m_s, c"vs"),
+                fs: None,
+                colors: &[],
+                depth: Some(DEPTH_FMT),
+                compare: vk::CompareOp::LESS_OR_EQUAL,
+                depth_write: true,
+                vertex: true,
+                bias: true,
+                clamp: true,
+            },
+        )?;
+        let p_gbuffer = gfx_pipeline(
+            &ctx,
+            layout,
+            &Gfx {
+                vs: (m_g, c"vs"),
+                fs: Some((m_g, c"fs")),
+                colors: &[COLOR_FMT_ALBEDO, COLOR_FMT_NORMAL, COLOR_FMT_LMUV],
+                depth: Some(DEPTH_FMT),
+                compare: vk::CompareOp::GREATER,
+                depth_write: true,
+                vertex: true,
+                bias: false,
+                clamp: false,
+            },
+        )?;
+        let p_tonemap = gfx_pipeline(
+            &ctx,
+            layout,
+            &Gfx {
+                vs: (m_t, c"vs"),
+                fs: Some((m_t, c"fs")),
+                colors: &[out_format],
+                depth: None,
+                compare: vk::CompareOp::ALWAYS,
+                depth_write: false,
+                vertex: false,
+                bias: false,
+                clamp: false,
+            },
+        )?;
+        let p_inject = compute_pipeline(&ctx, layout, m_v, c"inject")?;
+        let p_integrate = compute_pipeline(&ctx, layout, m_v, c"integrate")?;
+        let p_lighting = compute_pipeline(&ctx, layout, m_l, c"main")?;
+        unsafe {
+            for m in [m_g, m_s, m_v, m_l, m_t] {
+                ctx.device.destroy_shader_module(m, None);
+            }
+        }
+
+        let (cmd, fence) = unsafe {
+            let cmd = ctx.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(ctx.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            let fence = ctx
+                .device
+                .create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
+            (cmd, fence)
+        };
+
+        let targets = make_targets(&ctx, w, h)?;
+        let draws = world
+            .draws
+            .iter()
+            .map(|d| (d.first, d.count, [d.tex, d.tex2, d.flags, 0]))
+            .collect();
+        let mut r = Renderer {
+            ctx,
+            set_layouts,
+            layout,
+            pool,
+            sets0,
+            set1,
+            p_shadow,
+            p_gbuffer,
+            p_inject,
+            p_integrate,
+            p_lighting,
+            p_tonemap,
+            vbuf,
+            ibuf,
+            index_count: world.indices.len() as u32,
+            draws,
+            textures,
+            lm_full,
+            lm_ind,
+            has_indirect: world.lm_indirect.is_some(),
+            shadow2d,
+            shadow2d_views,
+            cube,
+            cube_views,
+            vols,
+            integrated,
+            frame_buf,
+            light_buf,
+            mat_buf,
+            samplers,
+            targets,
+            out_format,
+            cmd,
+            fence,
+            lights: world.lights.clone(),
+            dirty: vec![true; world.lights.len()],
+            slots,
+            sky_ambient: world.sky_ambient,
+            scene_center: (world.mins + world.maxs) * 0.5,
+            scene_radius: (world.maxs - world.mins).length() * 0.5,
+            frame_index: 0,
+            prev_view_proj: Mat4::IDENTITY,
+        };
+        r.write_sets();
+        eprintln!("renderer ready in {:.2}s", t0.elapsed().as_secs_f32());
+        Ok(r)
+    }
+
+    fn write_sets(&self) {
+        let t = &self.targets;
+        for parity in 0..2 {
+            let set = self.sets0[parity];
+            let cur = &self.vols[parity];
+            let hist = &self.vols[1 - parity];
+            let ro = vk::ImageLayout::READ_ONLY_OPTIMAL;
+            let g = vk::ImageLayout::GENERAL;
+            let img = |v: vk::ImageView, l| vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: v, image_layout: l };
+            let smp = |s| vk::DescriptorImageInfo { sampler: s, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED };
+            let image_infos: Vec<(u32, vk::DescriptorType, vk::DescriptorImageInfo)> = vec![
+                (3, vk::DescriptorType::SAMPLED_IMAGE, img(self.shadow2d.view, ro)),
+                (4, vk::DescriptorType::SAMPLED_IMAGE, img(self.cube.view, ro)),
+                (5, vk::DescriptorType::SAMPLER, smp(self.samplers[0])),
+                (6, vk::DescriptorType::SAMPLER, smp(self.samplers[1])),
+                (7, vk::DescriptorType::SAMPLER, smp(self.samplers[2])),
+                (8, vk::DescriptorType::SAMPLED_IMAGE, img(t.albedo.view, ro)),
+                (9, vk::DescriptorType::SAMPLED_IMAGE, img(t.normal.view, ro)),
+                (10, vk::DescriptorType::SAMPLED_IMAGE, img(t.lmuv.view, ro)),
+                (11, vk::DescriptorType::SAMPLED_IMAGE, img(t.depth.view, ro)),
+                (12, vk::DescriptorType::SAMPLED_IMAGE, img(self.lm_full.view, ro)),
+                (13, vk::DescriptorType::SAMPLED_IMAGE, img(self.lm_ind.view, ro)),
+                (14, vk::DescriptorType::STORAGE_IMAGE, img(cur.view, g)),
+                (15, vk::DescriptorType::SAMPLED_IMAGE, img(hist.view, g)),
+                (16, vk::DescriptorType::SAMPLED_IMAGE, img(cur.view, g)),
+                (17, vk::DescriptorType::STORAGE_IMAGE, img(self.integrated.view, g)),
+                (18, vk::DescriptorType::SAMPLED_IMAGE, img(self.integrated.view, g)),
+                (19, vk::DescriptorType::STORAGE_IMAGE, img(t.hdr.view, g)),
+                (20, vk::DescriptorType::SAMPLED_IMAGE, img(t.hdr.view, g)),
+                (21, vk::DescriptorType::SAMPLER, smp(self.samplers[3])),
+            ];
+            let buf_infos = [
+                (0, vk::DescriptorType::UNIFORM_BUFFER, self.frame_buf.buf),
+                (1, vk::DescriptorType::STORAGE_BUFFER, self.light_buf.buf),
+                (2, vk::DescriptorType::STORAGE_BUFFER, self.mat_buf.buf),
+            ];
+            let bi: Vec<[vk::DescriptorBufferInfo; 1]> = buf_infos
+                .iter()
+                .map(|(_, _, b)| [vk::DescriptorBufferInfo { buffer: *b, offset: 0, range: vk::WHOLE_SIZE }])
+                .collect();
+            let ii: Vec<[vk::DescriptorImageInfo; 1]> = image_infos.iter().map(|x| [x.2]).collect();
+            let mut writes = Vec::new();
+            for (k, (b, ty, _)) in buf_infos.iter().enumerate() {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(*b)
+                        .descriptor_type(*ty)
+                        .buffer_info(&bi[k]),
+                );
+            }
+            for (k, (b, ty, _)) in image_infos.iter().enumerate() {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(*b)
+                        .descriptor_type(*ty)
+                        .image_info(&ii[k]),
+                );
+            }
+            unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+        }
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) -> Result<()> {
+        if w == 0 || h == 0 || (w == self.targets.w && h == self.targets.h) {
+            return Ok(());
+        }
+        unsafe { self.ctx.device.device_wait_idle()? };
+        let nt = make_targets(&self.ctx, w, h)?;
+        let old = std::mem::replace(&mut self.targets, nt);
+        for i in [old.albedo, old.normal, old.lmuv, old.depth, old.hdr] {
+            self.ctx.destroy_image(i);
+        }
+        self.write_sets();
+        Ok(())
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.targets.w, self.targets.h)
+    }
+
+    fn cube_faces(pos: Vec3, n: f32, f: f32) -> [Mat4; 6] {
+        let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, n, f);
+        let dirs = [
+            (Vec3::X, Vec3::NEG_Y),
+            (Vec3::NEG_X, Vec3::NEG_Y),
+            (Vec3::Y, Vec3::Z),
+            (Vec3::NEG_Y, Vec3::NEG_Z),
+            (Vec3::Z, Vec3::NEG_Y),
+            (Vec3::NEG_Z, Vec3::NEG_Y),
+        ];
+        dirs.map(|(d, u)| proj * Mat4::look_to_rh(pos, d, u))
+    }
+
+    fn spot_matrix(l: &crate::world::Light) -> Mat4 {
+        let fov = (2.0 * l.stopdot2.clamp(-1.0, 1.0).acos() + 0.15).min(170f32.to_radians());
+        let up = if l.dir.z.abs() > 0.99 { Vec3::X } else { Vec3::Z };
+        Mat4::perspective_rh(fov, 1.0, 2.0, l.range.max(8.0)) * Mat4::look_to_rh(l.pos, l.dir, up)
+    }
+
+    fn sun_cascades(&self, cam: &Camera, aspect: f32, dir: Vec3) -> ([Mat4; CASCADES], [f32; CASCADES]) {
+        let far = (self.scene_radius * 2.0).min(6000.0);
+        let lambda = 0.8;
+        let mut splits = [0f32; CASCADES];
+        for (i, s) in splits.iter_mut().enumerate() {
+            let t = (i + 1) as f32 / CASCADES as f32;
+            let lg = NEAR * (far / NEAR).powf(t);
+            let un = NEAR + (far - NEAR) * t;
+            *s = lambda * lg + (1.0 - lambda) * un;
+        }
+        let fwd = cam.forward();
+        let right = cam.right();
+        let up = right.cross(fwd);
+        let th = (cam.fov_y.to_radians() * 0.5).tan();
+        let mut mats = [Mat4::IDENTITY; CASCADES];
+        let mut z0 = NEAR;
+        for i in 0..CASCADES {
+            let z1 = splits[i];
+            let mut corners = Vec::new();
+            for z in [z0, z1] {
+                let c = cam.pos + fwd * z;
+                let hy = z * th;
+                let hx = hy * aspect;
+                for sx in [-1.0, 1.0] {
+                    for sy in [-1.0, 1.0] {
+                        corners.push(c + right * hx * sx + up * hy * sy);
+                    }
+                }
+            }
+            let center = corners.iter().fold(Vec3::ZERO, |a, b| a + *b) / 8.0;
+            let r = corners.iter().map(|c| (*c - center).length()).fold(0.0f32, f32::max);
+            let r = (r / 16.0).ceil() * 16.0;
+            let depth = self.scene_radius * 2.0 + r * 2.0;
+            let lup = if dir.z.abs() > 0.99 { Vec3::X } else { Vec3::Z };
+            let eye = center - dir * (self.scene_radius + r);
+            let view = Mat4::look_to_rh(eye, dir, lup);
+            let mut proj = Mat4::orthographic_rh(-r, r, -r, r, 0.0, depth);
+            let m = proj * view;
+            let o = m * Vec4::new(0.0, 0.0, 0.0, 1.0);
+            let half = SHADOW_RES as f32 * 0.5;
+            let ox = o.x * half;
+            let oy = o.y * half;
+            proj.w_axis.x += (ox.round() - ox) / half;
+            proj.w_axis.y += (oy.round() - oy) / half;
+            mats[i] = proj * view;
+            z0 = z1;
+        }
+        (mats, splits)
+    }
+
+    pub fn render(&mut self, cam: &Camera, p: &Params, out: vk::Image, out_view: vk::ImageView, final_layout: vk::ImageLayout) -> Result<()> {
+        let ctx = &self.ctx;
+        let d = &ctx.device;
+        let (w, h) = (self.targets.w, self.targets.h);
+        let aspect = w as f32 / h as f32;
+        let view = cam.view();
+        let proj = cam.proj(aspect);
+        let vp = proj * view;
+        if self.frame_index == 0 {
+            self.prev_view_proj = vp;
+        }
+
+        let mut gpu_lights = Vec::with_capacity(self.lights.len());
+        let mut layer_mats: Vec<Mat4> = vec![Mat4::IDENTITY; self.shadow2d_views.len()];
+        let mut passes: Vec<(vk::ImageView, vk::Image, u32, Mat4, u32, bool)> = Vec::new();
+        let mut splits = [1e9f32; 4];
+        let mut sun_dir = Vec3::NEG_Z;
+        for (i, l) in self.lights.iter().enumerate() {
+            let near = 2.0f32;
+            let far = l.range.max(8.0);
+            let (shadow, kind) = match (self.slots[i], l.kind) {
+                (Slot::None, _) => (-1, l.kind),
+                (Slot::Layer(k), _) => {
+                    let m = Self::spot_matrix(l);
+                    layer_mats[k as usize] = m;
+                    if self.dirty[i] {
+                        passes.push((self.shadow2d_views[k as usize], self.shadow2d.image, k, m, SHADOW_RES, false));
+                    }
+                    (k as i32, l.kind)
+                }
+                (Slot::Cube(k), _) => {
+                    if self.dirty[i] {
+                        for (f, m) in Self::cube_faces(l.pos, near, far).iter().enumerate() {
+                            let layer = k * 6 + f as u32;
+                            passes.push((self.cube_views[layer as usize], self.cube.image, layer, *m, CUBE_RES, true));
+                        }
+                    }
+                    (k as i32, l.kind)
+                }
+                (Slot::Sun(base), _) => {
+                    sun_dir = l.dir;
+                    let (mats, s) = self.sun_cascades(cam, aspect, l.dir);
+                    splits = s;
+                    for (c, m) in mats.iter().enumerate() {
+                        let layer = base + c as u32;
+                        layer_mats[layer as usize] = *m;
+                        passes.push((self.shadow2d_views[layer as usize], self.shadow2d.image, layer, *m, SHADOW_RES, false));
+                    }
+                    (base as i32, l.kind)
+                }
+            };
+            gpu_lights.push(GpuLight {
+                pos: l.pos.into(),
+                kind: match kind {
+                    LightKind::Point => 0,
+                    LightKind::Spot => 1,
+                    LightKind::Sun => 2,
+                    LightKind::Surface => 3,
+                },
+                color: l.color.into(),
+                range: l.range,
+                dir: l.dir.into(),
+                exponent: l.exponent,
+                atten: l.atten.into(),
+                shadow,
+                cone: [l.stopdot, l.stopdot2, near, far],
+            });
+        }
+        let _ = sun_dir;
+        for dflag in self.dirty.iter_mut() {
+            *dflag = false;
+        }
+        if !gpu_lights.is_empty() {
+            self.light_buf.write(0, &gpu_lights);
+        }
+        self.mat_buf.write(0, &layer_mats);
+
+        let parity = (self.frame_index & 1) as usize;
+        let mut flags = 0u32;
+        if p.fog {
+            flags |= 1;
+        }
+        if p.shadows {
+            flags |= 2;
+        }
+        if self.has_indirect {
+            flags |= 4;
+        }
+        let ubo = FrameUbo {
+            view_proj: vp,
+            inv_view_proj: vp.inverse(),
+            prev_view_proj: self.prev_view_proj,
+            view,
+            cam_pos: cam.pos.extend(self.frame_index as f32 * 0.016),
+            cam_fwd: cam.forward().extend(0.0),
+            screen: Vec4::new(w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32),
+            params: Vec4::new(p.exposure, p.indirect_scale, if p.fog { p.fog_density } else { 0.0 }, p.fog_g),
+            vol: Vec4::new(
+                NEAR,
+                3000.0,
+                (self.frame_index % 1024) as f32,
+                if self.frame_index == 0 { 1.0 } else { 0.08 },
+            ),
+            counts: [self.lights.len() as u32, p.mode, 0, flags],
+            cascade_splits: Vec4::from(splits),
+            fog_color: Vec4::new(0.02, 0.025, 0.03, p.ambient),
+            shadow_params: Vec4::new(p.light_size, p.sun_angle, 1.0, NEAR),
+            sky_ambient: (self.sky_ambient + Vec3::splat(0.02)).extend(0.0),
+            fog_height: Vec4::new(self.scene_center.z - self.scene_radius, 0.0, p.fog_ambient, 0.0),
+        };
+        self.frame_buf.write(0, &[ubo]);
+        self.prev_view_proj = vp;
+
+        let cmd = self.cmd;
+        unsafe {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            let sets = [self.sets0[parity], self.set1];
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &sets, &[]);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &sets, &[]);
+            d.cmd_bind_vertex_buffers(cmd, 0, &[self.vbuf.buf], &[0]);
+            d.cmd_bind_index_buffer(cmd, self.ibuf.buf, 0, vk::IndexType::UINT32);
+
+            let opaque_count: u32 = self
+                .draws
+                .iter()
+                .filter(|d| d.2[2] & crate::world::MAT_TRANSLUCENT == 0)
+                .map(|d| d.1)
+                .sum();
+            for (pview, pimg, layer, m, res, _cube) in &passes {
+                ctx.barrier(cmd, *pimg, vk::ImageAspectFlags::DEPTH, vk::ImageLayout::READ_ONLY_OPTIMAL, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL, *layer, 1);
+                let da = vk::RenderingAttachmentInfo::default()
+                    .image_view(*pview)
+                    .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
+                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: *res, height: *res } };
+                d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(area).layer_count(1).depth_attachment(&da));
+                d.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: *res as f32, height: *res as f32, min_depth: 0.0, max_depth: 1.0 }]);
+                d.cmd_set_scissor(cmd, 0, &[area]);
+                d.cmd_set_depth_bias(cmd, 1.0, 0.0, 1.5);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.p_shadow);
+                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(m));
+                for dr in &self.draws {
+                    if dr.2[2] & crate::world::MAT_TRANSLUCENT == 0 {
+                        d.cmd_draw_indexed(cmd, dr.1, 1, dr.0, 0, 0);
+                    }
+                }
+                d.cmd_end_rendering(cmd);
+                ctx.barrier(cmd, *pimg, vk::ImageAspectFlags::DEPTH, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL, vk::ImageLayout::READ_ONLY_OPTIMAL, *layer, 1);
+            }
+            let _ = opaque_count;
+
+            let t = &self.targets;
+            for i in [&t.albedo, &t.normal, &t.lmuv] {
+                ctx.img_barrier(cmd, i, vk::ImageLayout::READ_ONLY_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            }
+            ctx.img_barrier(cmd, &t.depth, vk::ImageLayout::READ_ONLY_OPTIMAL, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
+            let ca: Vec<_> = [&t.albedo, &t.normal, &t.lmuv]
+                .iter()
+                .map(|i| {
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(i.view)
+                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 0.0] } })
+                })
+                .collect();
+            let da = vk::RenderingAttachmentInfo::default()
+                .image_view(t.depth.view)
+                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
+            let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: w, height: h } };
+            d.cmd_begin_rendering(
+                cmd,
+                &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&ca).depth_attachment(&da),
+            );
+            d.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            d.cmd_set_scissor(cmd, 0, &[area]);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.p_gbuffer);
+            for dr in &self.draws {
+                d.cmd_push_constants(
+                    cmd,
+                    self.layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&dr.2),
+                );
+                d.cmd_draw_indexed(cmd, dr.1, 1, dr.0, 0, 0);
+            }
+            d.cmd_end_rendering(cmd);
+            for i in [&t.albedo, &t.normal, &t.lmuv] {
+                ctx.img_barrier(cmd, i, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::READ_ONLY_OPTIMAL);
+            }
+            ctx.img_barrier(cmd, &t.depth, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL, vk::ImageLayout::READ_ONLY_OPTIMAL);
+
+            if p.fog {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_inject);
+                d.cmd_dispatch(cmd, VOL_DIMS[0].div_ceil(4), VOL_DIMS[1].div_ceil(4), VOL_DIMS[2].div_ceil(4));
+                ctx.memory_barrier(cmd);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_integrate);
+                d.cmd_dispatch(cmd, VOL_DIMS[0].div_ceil(8), VOL_DIMS[1].div_ceil(8), 1);
+                ctx.memory_barrier(cmd);
+            }
+
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_lighting);
+            d.cmd_dispatch(cmd, w.div_ceil(8), h.div_ceil(8), 1);
+            ctx.memory_barrier(cmd);
+
+            ctx.barrier(cmd, out, vk::ImageAspectFlags::COLOR, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 0, 1);
+            let oa = [vk::RenderingAttachmentInfo::default()
+                .image_view(out_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&oa));
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.p_tonemap);
+            d.cmd_draw(cmd, 3, 1, 0, 0);
+            d.cmd_end_rendering(cmd);
+            ctx.barrier(cmd, out, vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, final_layout, 0, 1);
+            d.end_command_buffer(cmd)?;
+        }
+        self.frame_index += 1;
+        Ok(())
+    }
+
+    pub fn light_count(&self) -> usize {
+        self.lights.len()
+    }
+
+    pub fn mark_all_dirty(&mut self) {
+        for d in self.dirty.iter_mut() {
+            *d = true;
+        }
+    }
+
+    pub fn destroy(self) {
+        unsafe {
+            let _ = self.ctx.device.device_wait_idle();
+        }
+        let _ = (self.set_layouts, self.pool);
+    }
+}

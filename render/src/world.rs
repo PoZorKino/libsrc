@@ -1,0 +1,444 @@
+use crate::bsp::*;
+use crate::fs::GameFs;
+use crate::vmt;
+use crate::vtf::{self, Tex, TexFormat};
+use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
+use std::collections::HashMap;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub lmuv: [f32; 2],
+    pub alpha: f32,
+}
+
+pub const MAT_ALPHATEST: u32 = 1;
+pub const MAT_UNLIT: u32 = 2;
+pub const MAT_TRANSLUCENT: u32 = 4;
+
+pub struct Draw {
+    pub first: u32,
+    pub count: u32,
+    pub tex: u32,
+    pub tex2: u32,
+    pub flags: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightKind {
+    Point,
+    Spot,
+    Sun,
+    Surface,
+}
+
+#[derive(Clone, Debug)]
+pub struct Light {
+    pub kind: LightKind,
+    pub pos: Vec3,
+    pub dir: Vec3,
+    pub color: Vec3,
+    pub atten: Vec3,
+    pub stopdot: f32,
+    pub stopdot2: f32,
+    pub exponent: f32,
+    pub range: f32,
+}
+
+pub struct World {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub draws: Vec<Draw>,
+    pub textures: Vec<Tex>,
+    pub lm_size: (u32, u32),
+    pub lm_full: Vec<f32>,
+    pub lm_indirect: Option<Vec<f32>>,
+    pub lights: Vec<Light>,
+    pub sky_ambient: Vec3,
+    pub spawn: (Vec3, f32),
+    pub mins: Vec3,
+    pub maxs: Vec3,
+}
+
+fn checker() -> Tex {
+    let mut px = vec![0u8; 64 * 64 * 4];
+    for y in 0..64 {
+        for x in 0..64 {
+            let on = ((x / 8) + (y / 8)) % 2 == 0;
+            let o = (y * 64 + x) * 4;
+            let c = if on { [200, 0, 200, 255] } else { [30, 30, 30, 255] };
+            px[o..o + 4].copy_from_slice(&c);
+        }
+    }
+    Tex { width: 64, height: 64, format: TexFormat::Rgba8, mips: vec![px] }
+}
+
+struct TexCache<'a> {
+    fs: &'a GameFs,
+    textures: Vec<Tex>,
+    by_name: HashMap<String, u32>,
+    missing: Vec<String>,
+}
+
+impl<'a> TexCache<'a> {
+    fn get(&mut self, name: &str) -> u32 {
+        let key = name.to_lowercase().replace('\\', "/");
+        if let Some(&i) = self.by_name.get(&key) {
+            return i;
+        }
+        let path = format!("materials/{}.vtf", key.trim_end_matches(".vtf"));
+        let idx = match self.fs.read(&path).and_then(|d| vtf::load(&d).ok()) {
+            Some(t) => {
+                self.textures.push(t);
+                (self.textures.len() - 1) as u32
+            }
+            None => {
+                self.missing.push(key.clone());
+                0
+            }
+        };
+        self.by_name.insert(key, idx);
+        idx
+    }
+}
+
+struct Packer {
+    width: u32,
+    x: u32,
+    y: u32,
+    row_h: u32,
+}
+
+impl Packer {
+    fn place(&mut self, w: u32, h: u32) -> (u32, u32) {
+        if self.x + w > self.width {
+            self.x = 0;
+            self.y += self.row_h;
+            self.row_h = 0;
+        }
+        let r = (self.x, self.y);
+        self.x += w;
+        self.row_h = self.row_h.max(h);
+        r
+    }
+}
+
+fn dot4(v: &[f32; 4], p: [f32; 3]) -> f32 {
+    v[0] * p[0] + v[1] * p[1] + v[2] * p[2] + v[3]
+}
+
+fn light_range(color: Vec3, c: f32, l: f32, q: f32, radius: f32) -> f32 {
+    if radius > 0.0 {
+        return radius;
+    }
+    let i = color.max_element();
+    let thr = 0.004;
+    let target = i / thr;
+    let d = if q > 1e-6 {
+        (-l + (l * l - 4.0 * q * (c - target)).max(0.0).sqrt()) / (2.0 * q)
+    } else if l > 1e-6 {
+        (target - c) / l
+    } else {
+        20000.0
+    };
+    d.clamp(64.0, 20000.0)
+}
+
+pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
+    let mut tc = TexCache { fs, textures: vec![checker()], by_name: HashMap::new(), missing: vec![] };
+    let mut mat_cache: HashMap<String, (u32, u32, u32)> = HashMap::new();
+
+    let mut render_models: Vec<(usize, Vec3)> = vec![(0, Vec3::ZERO)];
+    for e in &bsp.entities {
+        let cls = e.get("classname").map(|s| s.as_str()).unwrap_or("");
+        if let Some(m) = e.get("model") {
+            if let Some(n) = m.strip_prefix('*') {
+                let skip = cls.starts_with("trigger_")
+                    || cls.contains("clip")
+                    || cls == "func_areaportal"
+                    || cls == "func_occluder"
+                    || cls == "func_viscluster"
+                    || cls == "func_precipitation"
+                    || cls == "func_ladder"
+                    || cls == "func_buyzone"
+                    || cls == "func_bomb_target";
+                if !skip {
+                    if let Ok(i) = n.parse::<usize>() {
+                        let o = e.get("origin").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]);
+                        render_models.push((i, Vec3::from(o)));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut packer = Packer { width: 2048, x: 0, y: 0, row_h: 0 };
+    struct LmFace {
+        face: usize,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    }
+    let mut lm_faces: Vec<LmFace> = Vec::new();
+    let mut face_lm: HashMap<usize, usize> = HashMap::new();
+
+    let mut batches: HashMap<(u32, u32, u32), Vec<u32>> = HashMap::new();
+    let mut vertices: Vec<Vertex> = Vec::new();
+
+    for &(mi, origin) in &render_models {
+        let Some(model) = bsp.models.get(mi) else { continue };
+        for fi in model.first_face..model.first_face + model.num_faces {
+            let fi = fi as usize;
+            let f = &bsp.faces[fi];
+            if f.texinfo < 0 || f.dispinfo >= 0 {
+                continue;
+            }
+            let ti = &bsp.texinfos[f.texinfo as usize];
+            if ti.flags & (SURF_NODRAW | SURF_SKY | SURF_SKY2D | SURF_HINT | SURF_SKIP) != 0 {
+                continue;
+            }
+            let name = bsp.texname(ti).to_string();
+            let lname = name.to_lowercase();
+            if lname.starts_with("tools/") {
+                continue;
+            }
+            let key = *mat_cache.entry(lname.clone()).or_insert_with(|| match vmt::load(fs, &lname) {
+                Some(m) => {
+                    let t1 = m.basetexture.as_deref().map(|b| tc.get(b)).unwrap_or(0);
+                    let t2 = m.basetexture2.as_deref().map(|b| tc.get(b)).unwrap_or(u32::MAX);
+                    let mut flags = 0;
+                    if m.alphatest {
+                        flags |= MAT_ALPHATEST;
+                    }
+                    if m.translucent {
+                        flags |= MAT_TRANSLUCENT | MAT_ALPHATEST;
+                    }
+                    if m.unlit {
+                        flags |= MAT_UNLIT;
+                    }
+                    let t2 = if m.shader.contains("worldvertextransition") { t2 } else { u32::MAX };
+                    (t1, t2, flags)
+                }
+                None => {
+                    tc.missing.push(format!("vmt:{}", lname));
+                    (0, u32::MAX, 0)
+                }
+            });
+            let mut flags = key.2;
+            if ti.flags & SURF_NOLIGHT != 0 || f.lightofs < 0 {
+                flags |= MAT_UNLIT;
+            }
+            let key = (key.0, key.1, flags);
+
+            let verts = bsp.face_verts(f);
+            if verts.len() < 3 {
+                continue;
+            }
+            let pl = &bsp.planes[f.plane as usize];
+            let mut n = Vec3::from(pl.normal);
+            if f.side != 0 {
+                n = -n;
+            }
+            let (tw, th) = if ti.texdata >= 0 {
+                let td = &bsp.texdatas[ti.texdata as usize];
+                (td.width.max(1) as f32, td.height.max(1) as f32)
+            } else {
+                (64.0, 64.0)
+            };
+
+            let lm = if f.lightofs >= 0 && flags & MAT_UNLIT == 0 {
+                let w = (f.lm_size[0] + 1) as u32;
+                let h = (f.lm_size[1] + 1) as u32;
+                let (x, y) = packer.place(w + 2, h + 2);
+                lm_faces.push(LmFace { face: fi, x, y, w, h });
+                face_lm.insert(fi, lm_faces.len() - 1);
+                Some((x + 1, y + 1))
+            } else {
+                None
+            };
+
+            let base = vertices.len() as u32;
+            for v in &verts {
+                let u = dot4(&ti.tex_vecs[0], *v) / tw;
+                let vv = dot4(&ti.tex_vecs[1], *v) / th;
+                let lmuv = match lm {
+                    Some((ox, oy)) => {
+                        let s = dot4(&ti.lm_vecs[0], *v) - f.lm_mins[0] as f32;
+                        let t = dot4(&ti.lm_vecs[1], *v) - f.lm_mins[1] as f32;
+                        [ox as f32 + s + 0.5, oy as f32 + t + 0.5]
+                    }
+                    None => [-1.0, -1.0],
+                };
+                let p = Vec3::from(*v) + origin;
+                vertices.push(Vertex { pos: p.into(), normal: n.into(), uv: [u, vv], lmuv, alpha: 0.0 });
+            }
+            let idx = batches.entry(key).or_default();
+            for i in 1..verts.len() as u32 - 1 {
+                idx.extend_from_slice(&[base, base + i, base + i + 1]);
+            }
+        }
+    }
+
+    let lm_w = packer.width;
+    let lm_h = (packer.y + packer.row_h).max(1).next_power_of_two();
+    let fill = |src: &Bsp, out: &mut Vec<f32>, sub: Option<&Bsp>| {
+        for lf in &lm_faces {
+            let f = &src.faces[lf.face];
+            if f.lightofs < 0 {
+                continue;
+            }
+            let sf = sub.map(|s| s.faces[lf.face]);
+            for y in -1..=lf.h as i32 {
+                for x in -1..=lf.w as i32 {
+                    let cx = x.clamp(0, lf.w as i32 - 1) as usize;
+                    let cy = y.clamp(0, lf.h as i32 - 1) as usize;
+                    let o = f.lightofs as usize + (cy * lf.w as usize + cx) * 4;
+                    if o + 4 > src.lighting.len() {
+                        continue;
+                    }
+                    let mut c = src.luxel(o);
+                    if let (Some(s), Some(sf)) = (sub, sf) {
+                        let so = sf.lightofs as usize + (cy * lf.w as usize + cx) * 4;
+                        if sf.lightofs >= 0 && so + 4 <= s.lighting.len() {
+                            let b = s.luxel(so);
+                            for k in 0..3 {
+                                c[k] = (c[k] - b[k]).max(0.0);
+                            }
+                        }
+                    }
+                    let px = (lf.x as i32 + 1 + x) as usize;
+                    let py = (lf.y as i32 + 1 + y) as usize;
+                    let d = (py * lm_w as usize + px) * 4;
+                    out[d..d + 3].copy_from_slice(&c);
+                    out[d + 3] = 1.0;
+                }
+            }
+        }
+    };
+    let mut lm_full = vec![0f32; (lm_w * lm_h * 4) as usize];
+    fill(bsp, &mut lm_full, None);
+    let lm_indirect = indirect_ref.and_then(|r| {
+        if r.faces.len() != bsp.faces.len() {
+            eprintln!("indirect ref face count differs, ignoring");
+            return None;
+        }
+        let mut v = vec![0f32; (lm_w * lm_h * 4) as usize];
+        fill(bsp, &mut v, Some(r));
+        Some(v)
+    });
+
+    for v in vertices.iter_mut() {
+        if v.lmuv[0] >= 0.0 {
+            v.lmuv[0] /= lm_w as f32;
+            v.lmuv[1] /= lm_h as f32;
+        }
+    }
+
+    let mut keys: Vec<_> = batches.keys().cloned().collect();
+    keys.sort_by_key(|k| (k.2 & MAT_TRANSLUCENT, k.0, k.1));
+    let mut indices = Vec::new();
+    let mut draws = Vec::new();
+    for k in keys {
+        let idx = &batches[&k];
+        draws.push(Draw { first: indices.len() as u32, count: idx.len() as u32, tex: k.0, tex2: k.1, flags: k.2 });
+        indices.extend_from_slice(idx);
+    }
+
+    let mut lights = Vec::new();
+    let mut sky_ambient = Vec3::ZERO;
+    for wl in &bsp.worldlights {
+        let color = Vec3::from(wl.intensity);
+        let kind = match wl.kind {
+            1 | 4 => LightKind::Point,
+            2 => LightKind::Spot,
+            3 => LightKind::Sun,
+            0 => LightKind::Surface,
+            5 => {
+                sky_ambient += color;
+                continue;
+            }
+            _ => continue,
+        };
+        let (mut c, mut l, mut q) = (wl.constant, wl.linear, wl.quadratic);
+        if c == 0.0 && l == 0.0 && q == 0.0 {
+            q = 1.0;
+        }
+        if kind == LightKind::Surface {
+            c = 0.0;
+            l = 0.0;
+            q = 1.0;
+        }
+        if wl.kind == 4 {
+            c = 0.0;
+            l = 1.0;
+            q = 0.0;
+        }
+        lights.push(Light {
+            kind,
+            pos: Vec3::from(wl.origin),
+            dir: Vec3::from(wl.normal).normalize_or(Vec3::NEG_Z),
+            color,
+            atten: Vec3::new(c, l, q),
+            stopdot: wl.stopdot,
+            stopdot2: wl.stopdot2,
+            exponent: wl.exponent,
+            range: if kind == LightKind::Sun { 1e9 } else { light_range(color, c, l, q, wl.radius) },
+        });
+    }
+
+    let mut spawn = (Vec3::new(0.0, 0.0, 64.0), 0.0);
+    for e in &bsp.entities {
+        let cls = e.get("classname").map(|s| s.as_str()).unwrap_or("");
+        if cls == "info_player_start" || cls == "info_player_terrorist" || cls == "info_player_deathmatch" {
+            if let Some(o) = e.get("origin").and_then(|s| parse_vec3(s)) {
+                let yaw = e.get("angles").and_then(|s| parse_vec3(s)).map(|a| a[1]).unwrap_or(0.0);
+                spawn = (Vec3::from(o) + Vec3::new(0.0, 0.0, 64.0), yaw);
+                break;
+            }
+        }
+    }
+
+    let m0 = bsp.models.first().copied().unwrap_or(Model {
+        mins: [-1000.0; 3],
+        maxs: [1000.0; 3],
+        origin: [0.0; 3],
+        first_face: 0,
+        num_faces: 0,
+    });
+
+    if !tc.missing.is_empty() {
+        tc.missing.sort();
+        tc.missing.dedup();
+        eprintln!("missing {}: {:?}", tc.missing.len(), &tc.missing[..tc.missing.len().min(12)]);
+    }
+    eprintln!(
+        "world: {} verts, {} tris, {} draws, {} textures, lightmap {}x{}, {} lights",
+        vertices.len(),
+        indices.len() / 3,
+        draws.len(),
+        tc.textures.len(),
+        lm_w,
+        lm_h,
+        lights.len()
+    );
+
+    World {
+        vertices,
+        indices,
+        draws,
+        textures: tc.textures,
+        lm_size: (lm_w, lm_h),
+        lm_full,
+        lm_indirect,
+        lights,
+        sky_ambient,
+        spawn,
+        mins: Vec3::from(m0.mins),
+        maxs: Vec3::from(m0.maxs),
+    }
+}

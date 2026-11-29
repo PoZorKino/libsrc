@@ -1,0 +1,61 @@
+struct GPC {
+    tex: u32,
+    tex2: u32,
+    flags: u32,
+    pad: u32,
+}
+
+var<push_constant> gpc: GPC;
+
+@group(1) @binding(0) var mat_tex: binding_array<texture_2d<f32>>;
+
+struct VIn {
+    @location(0) pos: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) uv: vec2f,
+    @location(3) lmuv: vec2f,
+    @location(4) alpha: f32,
+}
+
+struct VOut {
+    @builtin(position) clip: vec4f,
+    @location(0) normal: vec3f,
+    @location(1) uv: vec2f,
+    @location(2) lmuv: vec2f,
+    @location(3) alpha: f32,
+}
+
+struct GOut {
+    @location(0) albedo: vec4f,
+    @location(1) normal: vec4f,
+    @location(2) lmuv: vec4f,
+}
+
+@vertex
+fn vs(v: VIn) -> VOut {
+    var o: VOut;
+    o.clip = frame.view_proj * vec4f(v.pos, 1.0);
+    o.normal = v.normal;
+    o.uv = v.uv;
+    o.lmuv = v.lmuv;
+    o.alpha = v.alpha;
+    return o;
+}
+
+@fragment
+fn fs(i: VOut) -> GOut {
+    let c1 = textureSample(mat_tex[gpc.tex], samp_wrap, i.uv);
+    var c2 = c1;
+    if (gpc.tex2 != 0xffffffffu) {
+        c2 = textureSample(mat_tex[gpc.tex2], samp_wrap, i.uv);
+    }
+    let c = mix(c1, c2, i.alpha);
+    if ((gpc.flags & 1u) != 0u && c.a < 0.5) {
+        discard;
+    }
+    var o: GOut;
+    o.albedo = vec4f(c.rgb, 1.0);
+    o.normal = vec4f(normalize(i.normal), f32(gpc.flags));
+    o.lmuv = vec4f(i.lmuv, 0.0, 0.0);
+    return o;
+}
