@@ -68,56 +68,9 @@ fn fs(i: WOut) -> @location(0) vec4f {
 
     let r = reflect(-v, n);
     let sky = sky_color(normalize(vec3f(r.xy, max(r.z, 0.12)))) * frame.sky_ambient.w;
-    var refl = sky;
-    var ts = 8.0;
-    var prev = 0.0;
-    var hit = false;
-    var huv = vec2f(0.0);
-    for (var k = 0; k < 48; k++) {
-        let c = frame.view_proj * vec4f(i.wp + r * ts, 1.0);
-        if (c.w <= 0.0) {
-            break;
-        }
-        let quv = (c.xy / c.w) * 0.5 + 0.5;
-        if (any(quv < vec2f(0.0)) || any(quv > vec2f(1.0))) {
-            break;
-        }
-        let sd = depth_px(quv);
-        let lin_sc = select(1e9, near / sd, sd > 0.0);
-        if (c.w > lin_sc) {
-            var a = prev;
-            var b = ts;
-            for (var m = 0; m < 6; m++) {
-                let mid = (a + b) * 0.5;
-                let cm = frame.view_proj * vec4f(i.wp + r * mid, 1.0);
-                let um = (cm.xy / cm.w) * 0.5 + 0.5;
-                let dm = depth_px(um);
-                let lm = select(1e9, near / dm, dm > 0.0);
-                if (cm.w > lm) {
-                    b = mid;
-                } else {
-                    a = mid;
-                }
-            }
-            let cb = frame.view_proj * vec4f(i.wp + r * b, 1.0);
-            let ub = (cb.xy / cb.w) * 0.5 + 0.5;
-            let db = depth_px(ub);
-            let lb = select(1e9, near / db, db > 0.0);
-            if (cb.w - lb < max(b * 0.08, 16.0)) {
-                hit = true;
-                huv = ub;
-            }
-            break;
-        }
-        prev = ts;
-        ts *= 1.12;
-    }
-    if (hit) {
-        let wob = tn * 0.035 * saturate(300.0 / lin_s + 0.15);
-        let edge = min(min(huv.x, 1.0 - huv.x), min(huv.y, 1.0 - huv.y));
-        let fade = saturate(edge * 8.0);
-        refl = mix(sky, textureSampleLevel(hdr_copy, samp_clamp, huv + wob, 0.0).rgb, fade);
-    }
+    let wob = tn * 0.03 * saturate(300.0 / lin_s + 0.2);
+    let rs = textureSampleLevel(refl_tex, samp_clamp, suv + wob, 0.0);
+    var refl = mix(sky, rs.rgb, rs.a);
     refl *= wpc.prm.z;
 
     let f = 0.02 + 0.98 * pow(1.0 - saturate(dot(n, v)), 5.0);

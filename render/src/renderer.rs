@@ -172,6 +172,8 @@ struct Targets {
     hdr: Image,
     hdr_copy: Image,
     scatter: Image,
+    refl: Image,
+    refl_depth: Image,
 }
 
 pub struct Renderer {
@@ -194,6 +196,8 @@ pub struct Renderer {
     draws: Vec<(u32, u32, [u32; 4])>,
     water_draws: Vec<(u32, u32, u32, [f32; 4])>,
     p_water: vk::Pipeline,
+    p_reflect: vk::Pipeline,
+    water_h: f32,
     textures: Vec<Image>,
     lm_full: Image,
     lm_ind: Image,
@@ -243,6 +247,7 @@ fn spv(name: &str) -> &'static [u8] {
         "lighting" => include_bytes!(concat!(env!("OUT_DIR"), "/lighting.spv")),
         "tonemap" => include_bytes!(concat!(env!("OUT_DIR"), "/tonemap.spv")),
         "water" => include_bytes!(concat!(env!("OUT_DIR"), "/water.spv")),
+        "reflect" => include_bytes!(concat!(env!("OUT_DIR"), "/reflect.spv")),
         _ => unreachable!(),
     }
 }
@@ -366,11 +371,14 @@ fn make_targets(ctx: &Ctx, w: u32, h: u32) -> Result<Targets> {
         hdr: ctx.image(&ImageDesc::d2(HDR_FMT, w, h, U::STORAGE | U::SAMPLED | U::COLOR_ATTACHMENT | U::TRANSFER_SRC), "hdr")?,
         hdr_copy: ctx.image(&ImageDesc::d2(HDR_FMT, w, h, U::SAMPLED | U::TRANSFER_DST), "hdr copy")?,
         scatter: ctx.image(&ImageDesc::d2(HDR_FMT, (w / 2).max(1), (h / 2).max(1), U::STORAGE | U::SAMPLED), "scatter")?,
+        refl: ctx.image(&ImageDesc::d2(HDR_FMT, (w / 2).max(1), (h / 2).max(1), U::COLOR_ATTACHMENT | U::SAMPLED), "refl")?,
+        refl_depth: ctx.image(&ImageDesc::d2(DEPTH_FMT, (w / 2).max(1), (h / 2).max(1), U::DEPTH_STENCIL_ATTACHMENT), "refl depth")?,
     };
     ctx.one_time(|cmd| {
         ctx.img_barrier(cmd, &t.hdr, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
         ctx.img_barrier(cmd, &t.scatter, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
         ctx.img_barrier(cmd, &t.hdr_copy, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+        ctx.img_barrier(cmd, &t.refl, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
         for i in [&t.albedo, &t.normal, &t.lmuv, &t.depth] {
             ctx.img_barrier(cmd, i, vk::ImageLayout::UNDEFINED, vk::ImageLayout::READ_ONLY_OPTIMAL);
         }
@@ -626,6 +634,7 @@ impl Renderer {
             T::STORAGE_IMAGE,
             T::SAMPLED_IMAGE,
             T::SAMPLED_IMAGE,
+            T::SAMPLED_IMAGE,
         ];
         let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let (set_layouts, layout, pool, sets0, set1) = unsafe {
@@ -767,14 +776,36 @@ impl Renderer {
             },
         )?;
         unsafe { ctx.device.destroy_shader_module(m_w, None) };
+        let m_r = ctx.shader(spv("reflect"))?;
+        let p_reflect = gfx_pipeline(
+            &ctx,
+            layout,
+            &Gfx {
+                vs: (m_r, c"vs"),
+                fs: Some((m_r, c"fs")),
+                colors: &[HDR_FMT],
+                depth: Some(DEPTH_FMT),
+                compare: vk::CompareOp::GREATER,
+                depth_write: true,
+                vertex: true,
+                bias: false,
+                clamp: false,
+            },
+        )?;
+        unsafe { ctx.device.destroy_shader_module(m_r, None) };
         let water_draws: Vec<(u32, u32, u32, [f32; 4])> = world
             .draws
             .iter()
             .filter(|d| d.flags & crate::world::MAT_WATER != 0)
             .map(|d| (d.first, d.count, d.tex, d.fog))
             .collect();
+        let water_h = water_draws
+            .iter()
+            .map(|d| world.vertices[world.indices[d.0 as usize] as usize].pos[2])
+            .next()
+            .unwrap_or(0.0);
         if !water_draws.is_empty() {
-            eprintln!("water: {} draws", water_draws.len());
+            eprintln!("water: {} draws, plane z {}", water_draws.len(), water_h);
         }
         unsafe {
             for m in [m_g, m_s, m_v, m_l, m_t] {
@@ -816,6 +847,8 @@ impl Renderer {
             p_lighting,
             p_scatter,
             p_water,
+            p_reflect,
+            water_h,
             water_draws,
             p_tonemap,
             vbuf,
@@ -900,6 +933,7 @@ impl Renderer {
                 (22, vk::DescriptorType::STORAGE_IMAGE, img(t.scatter.view, g)),
                 (23, vk::DescriptorType::SAMPLED_IMAGE, img(t.scatter.view, g)),
                 (24, vk::DescriptorType::SAMPLED_IMAGE, img(t.hdr_copy.view, g)),
+                (25, vk::DescriptorType::SAMPLED_IMAGE, img(t.refl.view, g)),
             ];
             let buf_infos = [
                 (0, vk::DescriptorType::UNIFORM_BUFFER, self.frame_buf.buf),
@@ -941,7 +975,7 @@ impl Renderer {
         unsafe { self.ctx.device.device_wait_idle()? };
         let nt = make_targets(&self.ctx, w, h)?;
         let old = std::mem::replace(&mut self.targets, nt);
-        for i in [old.albedo, old.normal, old.lmuv, old.depth, old.hdr, old.hdr_copy, old.scatter] {
+        for i in [old.albedo, old.normal, old.lmuv, old.depth, old.hdr, old.hdr_copy, old.scatter, old.refl, old.refl_depth] {
             self.ctx.destroy_image(i);
         }
         self.write_sets();
@@ -1311,6 +1345,50 @@ impl Renderer {
 
             if !self.water_draws.is_empty() {
                 let t = &self.targets;
+                let (rw, rh) = (t.refl.extent.width, t.refl.extent.height);
+                let rarea = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: rw, height: rh } };
+                ctx.img_barrier(cmd, &t.refl_depth, vk::ImageLayout::UNDEFINED, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
+                let rca = [vk::RenderingAttachmentInfo::default()
+                    .image_view(t.refl.view)
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } })];
+                let rda = vk::RenderingAttachmentInfo::default()
+                    .image_view(t.refl_depth.view)
+                    .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
+                d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(rarea).layer_count(1).color_attachments(&rca).depth_attachment(&rda));
+                d.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: rw as f32, height: rh as f32, min_depth: 0.0, max_depth: 1.0 }]);
+                d.cmd_set_scissor(cmd, 0, &[rarea]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.p_reflect);
+                let hz = self.water_h;
+                let mirror = Mat4::from_translation(Vec3::new(0.0, 0.0, hz))
+                    * Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0))
+                    * Mat4::from_translation(Vec3::new(0.0, 0.0, -hz));
+                let rvp = vp * mirror;
+                for dr in &self.draws {
+                    let fl = dr.2[2];
+                    if fl & (crate::world::MAT_SKYBOX | crate::world::MAT_TRANSLUCENT) != 0 {
+                        continue;
+                    }
+                    let mut pc = [0u8; 80];
+                    pc[..64].copy_from_slice(bytemuck::bytes_of(&rvp));
+                    pc[64..76].copy_from_slice(bytemuck::cast_slice(&[dr.2[0], dr.2[1], fl]));
+                    pc[76..80].copy_from_slice(bytemuck::bytes_of(&hz));
+                    d.cmd_push_constants(
+                        cmd,
+                        self.layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        &pc,
+                    );
+                    d.cmd_draw_indexed(cmd, dr.1, 1, dr.0, 0, 0);
+                }
+                d.cmd_end_rendering(cmd);
+                ctx.memory_barrier(cmd);
                 let full = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
                 d.cmd_copy_image(
                     cmd,
@@ -1579,7 +1657,7 @@ impl Renderer {
         unsafe {
             let d = &ctx.device;
             let _ = d.device_wait_idle();
-            for p in [self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_tonemap] {
+            for p in [self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_tonemap] {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
@@ -1601,7 +1679,7 @@ impl Renderer {
         for img in self
             .textures
             .into_iter()
-            .chain([self.lm_full, self.lm_ind, self.shadow2d, self.cube, v0, v1, self.integrated, t.albedo, t.normal, t.lmuv, t.depth, t.hdr, t.hdr_copy, t.scatter])
+            .chain([self.lm_full, self.lm_ind, self.shadow2d, self.cube, v0, v1, self.integrated, t.albedo, t.normal, t.lmuv, t.depth, t.hdr, t.hdr_copy, t.scatter, t.refl, t.refl_depth])
         {
             ctx.destroy_image(img);
         }

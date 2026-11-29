@@ -64,6 +64,7 @@ struct Light {
 @group(0) @binding(22) var scatter_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(23) var scatter_in: texture_2d<f32>;
 @group(0) @binding(24) var hdr_copy: texture_2d<f32>;
+@group(0) @binding(25) var refl_tex: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
 const KIND_POINT: u32 = 0u;
