@@ -317,7 +317,7 @@ impl Swap {
                 vk::Extent2D { width: w, height: h }
             };
             let modes = si.get_physical_device_surface_present_modes(ctx.pdev, surface)?;
-            let mode = if modes.contains(&vk::PresentModeKHR::MAILBOX) {
+            let mode = if std::env::var("SRCRENDER_NOVSYNC").is_ok() && modes.contains(&vk::PresentModeKHR::MAILBOX) {
                 vk::PresentModeKHR::MAILBOX
             } else {
                 vk::PresentModeKHR::FIFO
