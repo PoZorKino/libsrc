@@ -64,8 +64,9 @@ fn fs(i: WOut) -> @location(0) vec4f {
     let thick = max(lin_b - lin_s, 0.0);
     let fogend = max(wpc.fog.w, 8.0);
     let ray_len = thick / max(dot(-v, frame.cam_fwd.xyz), 0.1);
-    let absorb = 1.0 - exp(-ray_len / fogend * 3.5);
-    refr = mix(refr, wpc.fog.rgb * frame.sky_ambient.w, absorb);
+    let absorb = max(1.0 - exp(-ray_len / fogend * 3.5), 0.35);
+    let wcol = wpc.fog.rgb * frame.sky_ambient.w + sky_color(vec3f(0.0, 0.0, 1.0)) * frame.sky_ambient.w * 0.04;
+    refr = mix(refr * vec3f(0.7, 0.82, 0.82), wcol, absorb);
 
     let r = reflect(-v, n);
     let sky = sky_color(normalize(vec3f(r.xy, max(r.z, 0.12)))) * frame.sky_ambient.w;
@@ -74,7 +75,7 @@ fn fs(i: WOut) -> @location(0) vec4f {
     var refl = mix(sky, rs.rgb, rs.a);
     refl *= wpc.prm.z;
 
-    let f = 0.02 + 0.98 * pow(1.0 - saturate(dot(n, v)), 5.0);
+    let f = 0.08 + 0.92 * pow(1.0 - saturate(dot(n, v)), 4.0);
     var col = mix(refr, refl, f);
     if (wpc.prm.w > 0.5 && wpc.prm.w < 1.5) {
         col = refr;
