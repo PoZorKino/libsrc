@@ -63,7 +63,8 @@ fn fs(i: WOut) -> @location(0) vec4f {
     var refr = textureSampleLevel(hdr_copy, samp_clamp, ruv, 0.0).rgb;
     let thick = max(lin_b - lin_s, 0.0);
     let fogend = max(wpc.fog.w, 8.0);
-    let absorb = 1.0 - exp(-thick / fogend * 2.0);
+    let ray_len = thick / max(dot(-v, frame.cam_fwd.xyz), 0.1);
+    let absorb = 1.0 - exp(-ray_len / fogend * 3.5);
     refr = mix(refr, wpc.fog.rgb * frame.sky_ambient.w, absorb);
 
     let r = reflect(-v, n);
@@ -75,6 +76,13 @@ fn fs(i: WOut) -> @location(0) vec4f {
 
     let f = 0.02 + 0.98 * pow(1.0 - saturate(dot(n, v)), 5.0);
     var col = mix(refr, refl, f);
+    if (wpc.prm.w > 0.5 && wpc.prm.w < 1.5) {
+        col = refr;
+    } else if (wpc.prm.w > 1.5 && wpc.prm.w < 2.5) {
+        col = refl;
+    } else if (wpc.prm.w > 2.5) {
+        col = vec3f(f, rs.a, saturate(thick / 200.0));
+    }
 
     if (frame.extra.x != 0xffffffffu) {
         let l = lights[frame.extra.x];

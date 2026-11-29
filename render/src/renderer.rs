@@ -1424,7 +1424,7 @@ impl Renderer {
                     let mut pc = [0u8; 112];
                     pc[..64].copy_from_slice(bytemuck::bytes_of(&vp));
                     pc[64..80].copy_from_slice(bytemuck::cast_slice(fog));
-                    pc[80..96].copy_from_slice(bytemuck::cast_slice(&[time, 1.0f32, 1.0, 0.0]));
+                    pc[80..96].copy_from_slice(bytemuck::cast_slice(&[time, 1.0f32, 1.0, std::env::var("SRCRENDER_WATERDBG").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)]));
                     pc[96..112].copy_from_slice(bytemuck::cast_slice(&[*tex, 0u32, 0, 0]));
                     d.cmd_push_constants(
                         cmd,
