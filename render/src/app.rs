@@ -1,5 +1,5 @@
 use crate::renderer::{Camera, Params, Renderer};
-use crate::{apply_moves, editor, fs, initial_camera, load_world, ui, vkctx, world, Args, Swap, SWAP_FMT};
+use crate::{apply_moves, editor, fs, initial_camera, load_world, phys, ui, vkctx, world, Args, Swap, SWAP_FMT};
 use anyhow::Result;
 use ash::vk;
 use glam::Vec3;
@@ -74,12 +74,23 @@ pub struct App {
     pub shot_request: bool,
     pub frame_count: u64,
     pub quit: bool,
+    pub phys: Option<phys::Physics>,
+    pub captured: bool,
+    pub rmb: bool,
 }
 
 impl App {
     pub fn new(args: Args, world: world::World, cam: Camera, params: Params, maps: Vec<String>) -> App {
         let current_map = args.map.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let mut ph = phys::Physics::new(&world);
+        if args.cam.is_some() {
+            ph.player.noclip = true;
+            ph.teleport(cam.pos);
+        }
         App {
+            phys: Some(ph),
+            captured: false,
+            rmb: false,
             args,
             world: Some(world),
             window: None,
@@ -133,6 +144,7 @@ impl App {
                 match Renderer::new(ctx, &world, ext.width, ext.height, SWAP_FMT) {
                     Ok(r) => {
                         self.renderer = Some(r);
+                        self.phys = Some(phys::Physics::new(&world));
                         self.cam = initial_camera(&a, &world);
                         if world.sun_spread > 0.0 {
                             self.params.sun_angle = (world.sun_spread.to_radians() * 0.5).tan();
@@ -152,6 +164,20 @@ impl App {
     }
 
     fn draw_ui(&mut self, ctx: &egui::Context) {
+        {
+            let sr = ctx.screen_rect();
+            let c = sr.center();
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("crosshair")));
+            p.circle_filled(c, 2.5, egui::Color32::from_white_alpha(220));
+            p.circle_stroke(c, 3.5, egui::Stroke::new(1.0_f32, egui::Color32::from_black_alpha(160)));
+            let noclip = self.phys.as_ref().map(|p| p.player.noclip).unwrap_or(false);
+            let hint = if self.captured {
+                format!("{}  |  E use/grab, LMB throw, V noclip, Esc release mouse", if noclip { "noclip" } else { "walk" })
+            } else {
+                "click the scene to play  |  RMB hold to look".to_string()
+            };
+            p.text(egui::pos2(c.x, sr.max.y - 18.0), egui::Align2::CENTER_CENTER, hint, egui::FontId::proportional(13.0), egui::Color32::from_white_alpha(200));
+        }
         if let Some(r) = self.renderer.as_mut() {
             self.editor.viewport(ctx, r, &self.cam);
             self.editor.properties(ctx, r, &mut self.cam);
@@ -266,6 +292,18 @@ impl App {
             KeyCode::KeyF => self.params.fog = !self.params.fog,
             KeyCode::KeyT => self.params.shadows = !self.params.shadows,
             KeyCode::KeyY => self.params.aces = !self.params.aces,
+            KeyCode::KeyV => {
+                if let Some(p) = self.phys.as_mut() {
+                    p.player.noclip = !p.player.noclip;
+                    p.player.vel = Vec3::ZERO;
+                }
+            }
+            KeyCode::KeyE => {
+                let inp = self.input();
+                if let Some(p) = self.phys.as_mut() {
+                    p.use_key(&inp);
+                }
+            }
             _ => {}
         }
         let Some(r) = self.renderer.as_mut() else { return };
@@ -301,8 +339,52 @@ impl App {
         }
     }
 
+    fn input(&self) -> phys::Input {
+        let k = |c| self.keys.contains(&c);
+        let ax = |a: KeyCode, b: KeyCode| (k(a) as i32 - k(b) as i32) as f32;
+        let noclip = self.phys.as_ref().map(|p| p.player.noclip).unwrap_or(false);
+        phys::Input {
+            fwd: ax(KeyCode::KeyW, KeyCode::KeyS),
+            right: ax(KeyCode::KeyD, KeyCode::KeyA),
+            up: if noclip { ax(KeyCode::Space, KeyCode::ControlLeft) } else { 0.0 },
+            jump: k(KeyCode::Space),
+            crouch: k(KeyCode::ControlLeft),
+            sprint: k(KeyCode::ShiftLeft),
+            walk: k(KeyCode::AltLeft),
+            yaw: self.cam.yaw,
+            pitch: self.cam.pitch,
+        }
+    }
+
+    fn set_capture(&mut self, on: bool) {
+        self.captured = on;
+        self.apply_grab();
+    }
+
+    fn apply_grab(&mut self) {
+        self.look = self.captured || self.rmb;
+        let w = self.window.as_ref().unwrap();
+        if self.look {
+            let _ = w.set_cursor_grab(CursorGrabMode::Confined).or_else(|_| w.set_cursor_grab(CursorGrabMode::Locked));
+            w.set_cursor_visible(false);
+        } else {
+            let _ = w.set_cursor_grab(CursorGrabMode::None);
+            w.set_cursor_visible(true);
+        }
+    }
+
     fn update(&mut self, dt: f32) {
-        if self.egui_ctx.wants_keyboard_input() {
+        let typing = self.egui_ctx.wants_keyboard_input();
+        let inp = if typing { phys::Input { yaw: self.cam.yaw, pitch: self.cam.pitch, ..Default::default() } } else { self.input() };
+        if let Some(p) = self.phys.as_mut() {
+            p.step(dt, &inp);
+            self.cam.pos = p.player.eye();
+            let mats = p.object_mats();
+            if let Some(r) = self.renderer.as_mut() {
+                r.set_objects(&mats);
+            }
+        }
+        if typing {
             return;
         }
         let fwd = self.cam.forward();
@@ -329,13 +411,7 @@ impl App {
         if k(KeyCode::KeyA) {
             mv -= right;
         }
-        if k(KeyCode::KeyE) || k(KeyCode::Space) {
-            mv += Vec3::Z;
-        }
-        if k(KeyCode::KeyQ) {
-            mv -= Vec3::Z;
-        }
-        self.cam.pos += mv * speed * dt;
+        let _ = (mv, speed);
         let mut lm = Vec3::ZERO;
         let flat = Vec3::new(fwd.x, fwd.y, 0.0).normalize_or_zero();
         if k(KeyCode::ArrowUp) {
@@ -569,7 +645,11 @@ impl ApplicationHandler for App {
                             return;
                         }
                         if c == KeyCode::Escape {
-                            el.exit();
+                            if self.captured {
+                                self.set_capture(false);
+                            } else {
+                                el.exit();
+                            }
                             return;
                         }
                         if !event.repeat {
@@ -585,14 +665,17 @@ impl ApplicationHandler for App {
                 if consumed && state == ElementState::Pressed {
                     return;
                 }
-                self.look = state == ElementState::Pressed;
-                let w = self.window.as_ref().unwrap();
-                if self.look {
-                    let _ = w.set_cursor_grab(CursorGrabMode::Confined).or_else(|_| w.set_cursor_grab(CursorGrabMode::Locked));
-                    w.set_cursor_visible(false);
-                } else {
-                    let _ = w.set_cursor_grab(CursorGrabMode::None);
-                    w.set_cursor_visible(true);
+                self.rmb = state == ElementState::Pressed;
+                self.apply_grab();
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                if self.captured {
+                    let inp = self.input();
+                    if let Some(p) = self.phys.as_mut() {
+                        p.throw(&inp);
+                    }
+                } else if !consumed && !self.egui_ctx.is_pointer_over_area() && !self.editor.enabled {
+                    self.set_capture(true);
                 }
             }
             WindowEvent::RedrawRequested => {

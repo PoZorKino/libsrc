@@ -134,6 +134,7 @@ fn polygon_clamp(poly: &[glam::Vec2], q: glam::Vec2) -> glam::Vec2 {
 }
 
 pub struct Draw {
+    pub obj: u32,
     pub first: u32,
     pub count: u32,
     pub tex: u32,
@@ -183,7 +184,48 @@ pub struct SkyPaint {
     pub stars: Option<u32>,
 }
 
+pub const SOLIDISH: i32 = 0x1 | 0x2 | 0x8 | 0x4000;
+pub const PLAYERCLIP: i32 = 0x10000;
+
+#[derive(Clone, Copy, Debug)]
+pub enum ObjKind {
+    Prop,
+    Slide { dir: Vec3, dist: f32, speed: f32 },
+    Rotate { axis: Vec3, angle: f32, speed: f32, away: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct Obj {
+    pub kind: ObjKind,
+    pub origin: Vec3,
+    pub rot: glam::Quat,
+    pub hulls: Vec<Vec<Vec3>>,
+    pub mass: f32,
+}
+
+fn angle_forward(a: [f32; 3]) -> Vec3 {
+    let (p, y) = (a[0].to_radians(), a[1].to_radians());
+    Vec3::new(p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()).normalize_or(Vec3::Z)
+}
+
+fn hull_mass(h: &[Vec<Vec3>]) -> f32 {
+    let mut mn = Vec3::splat(f32::MAX);
+    let mut mx = Vec3::splat(f32::MIN);
+    for p in h.iter().flatten() {
+        mn = mn.min(*p);
+        mx = mx.max(*p);
+    }
+    if mn.x > mx.x {
+        return 10.0;
+    }
+    let s = mx - mn;
+    (s.x * s.y * s.z * 1.6e-4).clamp(1.0, 2000.0)
+}
+
 pub struct World {
+    pub objects: Vec<Obj>,
+    pub hulls: Vec<(Vec<Vec3>, bool)>,
+    pub col_tris: Vec<[Vec3; 3]>,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub draws: Vec<Draw>,
@@ -301,7 +343,20 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
     let mut tc = TexCache { fs, textures: vec![checker(), solid([22, 38, 40, 255]), solid([200, 210, 220, 60])], by_name: HashMap::new(), missing: vec![] };
     let mut mat_cache: HashMap<String, (u32, u32, u32)> = HashMap::new();
 
-    let mut render_models: Vec<(usize, Vec3)> = vec![(0, Vec3::ZERO)];
+    let mut objects: Vec<Obj> = Vec::new();
+    let mut hulls: Vec<(Vec<Vec3>, bool)> = Vec::new();
+    let mut col_tris: Vec<[Vec3; 3]> = Vec::new();
+    let brush_pts = |bi: usize| -> Vec<Vec3> { bsp.brush_hull(bi).into_iter().map(Vec3::from).collect() };
+    for bi in bsp.model_brushes(0) {
+        let c = bsp.brushes[bi].contents;
+        if c & (SOLIDISH | PLAYERCLIP) != 0 {
+            let pts = brush_pts(bi);
+            if pts.len() >= 4 {
+                hulls.push((pts, c & SOLIDISH == 0));
+            }
+        }
+    }
+    let mut render_models: Vec<(usize, Vec3, u32)> = vec![(0, Vec3::ZERO, 0)];
     for e in &bsp.entities {
         let cls = e.get("classname").map(|s| s.as_str()).unwrap_or("");
         if let Some(m) = e.get("model") {
@@ -317,8 +372,44 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
                     || cls == "func_bomb_target";
                 if !skip {
                     if let Ok(i) = n.parse::<usize>() {
-                        let o = e.get("origin").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]);
-                        render_models.push((i, Vec3::from(o)));
+                        let o = Vec3::from(e.get("origin").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]));
+                        let fget = |k: &str, d: f32| e.get(k).and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(d);
+                        let flags = e.get("spawnflags").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+                        let model_hulls = || -> Vec<Vec<Vec3>> {
+                            bsp.model_brushes(i).into_iter().filter(|&bi| bsp.brushes[bi].contents & SOLIDISH != 0).map(brush_pts).filter(|p| p.len() >= 4).collect()
+                        };
+                        let kind = match cls {
+                            "func_door" => {
+                                let md = e.get("movedir").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]);
+                                let dir = angle_forward(md);
+                                let mm = &bsp.models[i];
+                                let size = Vec3::from(mm.maxs) - Vec3::from(mm.mins);
+                                let dist = (dir.abs().dot(size) - fget("lip", 0.0)).max(0.0);
+                                Some(ObjKind::Slide { dir, dist, speed: fget("speed", 100.0) })
+                            }
+                            "func_door_rotating" => {
+                                let axis = if flags & 64 != 0 { Vec3::X } else if flags & 128 != 0 { Vec3::Y } else { Vec3::Z };
+                                let mut ang = fget("distance", 90.0);
+                                if flags & 2 != 0 {
+                                    ang = -ang;
+                                }
+                                Some(ObjKind::Rotate { axis, angle: ang, speed: fget("speed", 100.0), away: flags & 16 == 0 })
+                            }
+                            "func_physbox" | "func_physbox_multiplayer" => Some(ObjKind::Prop),
+                            _ => None,
+                        };
+                        let mut obj = 0u32;
+                        if let Some(kind) = kind {
+                            let hl = model_hulls();
+                            let mass = if matches!(kind, ObjKind::Prop) { hull_mass(&hl) } else { 0.0 };
+                            objects.push(Obj { kind, origin: o, rot: glam::Quat::IDENTITY, hulls: hl, mass });
+                            obj = objects.len() as u32;
+                        } else if !(cls == "func_illusionary" || (cls == "func_brush" && fget("Solidity", 0.0) == 1.0) || cls.starts_with("func_dust") || cls == "func_smokevolume") {
+                            for h in model_hulls() {
+                                hulls.push((h.into_iter().map(|q| q + o).collect(), false));
+                            }
+                        }
+                        render_models.push((i, o, obj));
                     }
                 }
             }
@@ -338,14 +429,14 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
 
     let sky_faces = bsp.skybox_faces();
     eprintln!("3d skybox faces: {}", sky_faces.len());
-    let mut batches: HashMap<(u32, u32, u32), Vec<u32>> = HashMap::new();
+    let mut batches: HashMap<(u32, u32, u32, u32), Vec<u32>> = HashMap::new();
     let mut luxels: Vec<Luxel> = Vec::new();
     let mut lux_faces: Vec<LuxFace> = Vec::new();
     let mut vert_refl: Vec<[f32; 3]> = Vec::new();
     let mut water_fog: HashMap<u32, [f32; 12]> = HashMap::new();
     let mut vertices: Vec<Vertex> = Vec::new();
 
-    for &(mi, origin) in &render_models {
+    for &(mi, origin, cur_obj) in &render_models {
         let Some(model) = bsp.models.get(mi) else { continue };
         for fi in model.first_face..model.first_face + model.num_faces {
             let fi = fi as usize;
@@ -548,7 +639,12 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
                         kind: LuxKind::Disp { base, ns, n },
                     });
                 }
-                batches.entry(key).or_default().extend_from_slice(&tris);
+                if mi == 0 && !in_skybox {
+                    for t in tris.chunks(3) {
+                        col_tris.push([Vec3::from(vertices[t[0] as usize].pos), Vec3::from(vertices[t[1] as usize].pos), Vec3::from(vertices[t[2] as usize].pos)]);
+                    }
+                }
+                batches.entry((key.0, key.1, key.2, cur_obj)).or_default().extend_from_slice(&tris);
                 continue;
             }
 
@@ -599,7 +695,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
                     kind,
                 });
             }
-            let idx = batches.entry(key).or_default();
+            let idx = batches.entry((key.0, key.1, key.2, cur_obj)).or_default();
             for i in 1..verts.len() as u32 - 1 {
                 idx.extend_from_slice(&[base, base + i, base + i + 1]);
             }
@@ -608,12 +704,12 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
 
     let brush_vert_end = vertices.len();
     let sky_area = bsp.skybox_area();
-    let mut props: Vec<(String, [f32; 3], [f32; 3], i32, Option<[f32; 3]>, f32)> = bsp
+    let mut props: Vec<(String, [f32; 3], [f32; 3], i32, Option<[f32; 3]>, f32, String, u8, Option<usize>)> = bsp
         .static_props
         .iter()
-        .map(|p| (p.model.clone(), p.origin, p.angles, p.skin, p.lighting_origin, p.scale))
+        .map(|p| (p.model.clone(), p.origin, p.angles, p.skin, p.lighting_origin, p.scale, String::new(), p.solid, None))
         .collect();
-    for e in &bsp.entities {
+    for (ei, e) in bsp.entities.iter().enumerate() {
         let cls = e.get("classname").map(|s| s.as_str()).unwrap_or("");
         if !cls.starts_with("prop_") {
             continue;
@@ -625,12 +721,13 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
         let o = e.get("origin").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]);
         let a = e.get("angles").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]);
         let skin = e.get("skin").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-        props.push((m.clone(), o, a, skin, None, 1.0));
+        let solid = e.get("solid").and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or(6);
+        props.push((m.clone(), o, a, skin, None, 1.0, cls.to_string(), solid, Some(ei)));
     }
     let mut model_cache: HashMap<String, Option<std::rc::Rc<mdl::Model>>> = HashMap::new();
     let mut prop_ok = 0;
     let mut prop_missing: Vec<String> = Vec::new();
-    for (name, origin, angles, skin, light_o, scale) in &props {
+    for (name, origin, angles, skin, light_o, scale, cls, solid, ent) in &props {
         let key = name.to_lowercase().replace('\\', "/");
         let model = model_cache
             .entry(key.clone())
@@ -667,6 +764,31 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
         .unwrap_or([[0.25; 3]; 6]);
         if std::env::var("SRCRENDER_PROPDBG").is_ok() && prop_ok < 6 {
             eprintln!("prop {} at {:?} leaf {:?} amb {:?}", key, lo, bsp.leaf_at(lo).map(|l| (l, bsp.amb_index.get(l).copied(), bsp.leafs[l].contents)), cube[4]);
+        }
+        let mut cur_obj = 0u32;
+        if !in_sky {
+            let phy = crate::phy::load(fs, &key);
+            let pieces: Vec<Vec<Vec3>> = match &phy {
+                Some(ph) if !ph.pieces.is_empty() => ph.pieces.iter().map(|pc| pc.iter().map(|q| *q * *scale).collect()).collect(),
+                _ => vec![model.verts.iter().map(|v| v.pos * *scale).collect()],
+            };
+            let ev = |k: &str, d: f32| ent.and_then(|i| bsp.entities[i].get(k)).and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(d);
+            let kind = if cls.starts_with("prop_physics") {
+                Some(ObjKind::Prop)
+            } else if cls == "prop_door_rotating" {
+                Some(ObjKind::Rotate { axis: Vec3::Z, angle: ev("distance", 90.0), speed: ev("speed", 100.0), away: true })
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                let mass = phy.as_ref().map(|p| p.mass).filter(|m| *m > 0.0).unwrap_or_else(|| hull_mass(&pieces));
+                objects.push(Obj { kind, origin: org, rot: glam::Quat::from_mat3(&rot), hulls: pieces, mass });
+                cur_obj = objects.len() as u32;
+            } else if *solid != 0 {
+                for pc in pieces {
+                    hulls.push((pc.iter().map(|q| org + rot * *q).collect(), false));
+                }
+            }
         }
         let base = vertices.len() as u32;
         for v in &model.verts {
@@ -708,7 +830,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
             if in_sky {
                 flags |= MAT_SKYBOX;
             }
-            let idx = batches.entry((t1, u32::MAX.min(t2), flags)).or_default();
+            let idx = batches.entry((t1, u32::MAX.min(t2), flags, cur_obj)).or_default();
             idx.extend(mesh.indices.iter().map(|i| base + i));
         }
     }
@@ -819,7 +941,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
     for k in keys {
         let idx = &batches[&k];
         let wf = if k.2 & MAT_WATER != 0 { water_fog.get(&k.0).copied().unwrap_or([0.02, 0.04, 0.05, 256.0, 0.0, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0]) } else { [0.0; 12] };
-        draws.push(Draw { first: indices.len() as u32, count: idx.len() as u32, tex: k.0, tex2: k.1, flags: k.2, fog: [wf[0], wf[1], wf[2], wf[3]], water: [wf[4], wf[5], wf[6], wf[7]], scroll: [wf[8], wf[9], wf[10], wf[11]] });
+        draws.push(Draw { obj: k.3, first: indices.len() as u32, count: idx.len() as u32, tex: k.0, tex2: k.1, flags: k.2, fog: [wf[0], wf[1], wf[2], wf[3]], water: [wf[4], wf[5], wf[6], wf[7]], scroll: [wf[8], wf[9], wf[10], wf[11]] });
         indices.extend_from_slice(idx);
     }
 
@@ -1005,6 +1127,9 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
         vertices,
         indices,
         draws,
+        objects,
+        hulls,
+        col_tris,
         textures: tc.textures,
         lm_size: (lm_w, lm_h),
         live_size: (live_w, live_h),

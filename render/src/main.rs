@@ -5,6 +5,8 @@ mod fs;
 mod ui;
 mod gma;
 mod mdl;
+mod phy;
+mod phys;
 mod renderer;
 mod rt;
 mod vkctx;
@@ -238,7 +240,44 @@ fn run_shot(a: &Args) -> Result<()> {
     let fmt = vk::Format::R8G8B8A8_SRGB;
     let mut r = Renderer::new(ctx, &w, a.width, a.height, fmt)?;
     apply_moves(&mut r, &a.light_moves);
-    let cam = initial_camera(a, &w);
+    let mut cam = initial_camera(a, &w);
+    let mut phys_mats: Option<Vec<glam::Mat4>> = None;
+    if let Ok(t) = std::env::var("SRCRENDER_PHYSTEST") {
+        let mut ph = phys::Physics::new(&w);
+        if a.cam.is_some() {
+            ph.teleport(cam.pos);
+        }
+        let mut inp = phys::Input { yaw: cam.yaw, pitch: cam.pitch, ..Default::default() };
+        let steps: Vec<f32> = t.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let fall = steps.first().copied().unwrap_or(1.0);
+        let walk = steps.get(1).copied().unwrap_or(2.0);
+        for k in 0..(fall * 60.0) as i32 {
+            ph.step(1.0 / 60.0, &inp);
+            if k % 20 == 0 {
+                eprintln!("fall t={:.2} center {:?} ground {}", k as f32 / 60.0, ph.player.center, ph.player.on_ground);
+            }
+        }
+        inp.fwd = 1.0;
+        for k in 0..(walk * 60.0) as i32 {
+            ph.step(1.0 / 60.0, &inp);
+            if k % 20 == 0 {
+                eprintln!("walk t={:.2} center {:?} vel {:?} ground {}", k as f32 / 60.0, ph.player.center, ph.player.vel, ph.player.on_ground);
+            }
+        }
+        inp.fwd = 0.0;
+        ph.use_key(&inp);
+        eprintln!("use -> holding {}", ph.holding());
+        for _ in 0..90 {
+            ph.step(1.0 / 60.0, &inp);
+        }
+        cam.pos = ph.player.eye();
+        phys_mats = Some(ph.object_mats());
+        let moved = phys_mats.as_ref().unwrap().iter().filter(|m| **m != glam::Mat4::IDENTITY).count();
+        eprintln!("objects moved {} eye {:?}", moved, cam.pos);
+    }
+    if let Some(m) = &phys_mats {
+        r.set_objects(m);
+    }
     if let Ok(pk) = std::env::var("SRCRENDER_PICK") {
         let f: Vec<f32> = pk.split(',').filter_map(|v| v.trim().parse().ok()).collect();
         let aspect = a.width as f32 / a.height as f32;

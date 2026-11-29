@@ -213,6 +213,9 @@ pub struct Renderer {
     lrest: Image,
     budget_buf: Buffer,
     live_snap: Vec<[f32; 18]>,
+    obj_buf: Buffer,
+    obj_bounds: Vec<(Vec3, f32)>,
+    obj_mats: Vec<Mat4>,
     live_params: [f32; 3],
     live_global: bool,
     live_sph: Vec<[f32; 4]>,
@@ -581,6 +584,23 @@ impl Renderer {
             }
         })?;
 
+        let obj_buf = ctx.buffer(
+            ((world.objects.len() + 1) * 64) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+            "objects",
+        )?;
+        obj_buf.write(0, &vec![Mat4::IDENTITY; world.objects.len() + 1]);
+        let obj_bounds: Vec<(Vec3, f32)> = world
+            .objects
+            .iter()
+            .map(|o| {
+                let pts: Vec<Vec3> = o.hulls.iter().flatten().map(|p| o.origin + o.rot * *p).collect();
+                let c = if pts.is_empty() { o.origin } else { pts.iter().fold(Vec3::ZERO, |a, b| a + *b) / pts.len() as f32 };
+                let r = pts.iter().map(|p| (*p - c).length()).fold(16.0f32, f32::max);
+                (c, r)
+            })
+            .collect();
         let frame_buf = ctx.buffer(
             std::mem::size_of::<FrameUbo>() as u64,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
@@ -689,6 +709,7 @@ impl Renderer {
             T::SAMPLED_IMAGE,
             T::STORAGE_IMAGE,
             T::SAMPLED_IMAGE,
+            T::STORAGE_BUFFER,
         ];
         let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let (set_layouts, layout, pool, sets0, set1) = unsafe {
@@ -822,7 +843,7 @@ impl Renderer {
             .draws
             .iter()
             .filter(|d| {
-                d.flags & (crate::world::MAT_SKYBOX | crate::world::MAT_TRANSLUCENT | crate::world::MAT_ALPHATEST | crate::world::MAT_WATER) == 0
+                d.obj == 0 && d.flags & (crate::world::MAT_SKYBOX | crate::world::MAT_TRANSLUCENT | crate::world::MAT_ALPHATEST | crate::world::MAT_WATER) == 0
             })
             .flat_map(|d| world.indices[d.first as usize..(d.first + d.count) as usize].iter().copied())
             .collect();
@@ -976,7 +997,7 @@ impl Renderer {
             .draws
             .iter()
             .filter(|d| d.flags & crate::world::MAT_WATER == 0)
-            .map(|d| (d.first, d.count, [d.tex, d.tex2, d.flags, 0]))
+            .map(|d| (d.first, d.count, [d.tex, d.tex2, d.flags, d.obj]))
             .collect();
         let mut r = Renderer {
             ctx,
@@ -1000,6 +1021,9 @@ impl Renderer {
             lrest,
             budget_buf,
             live_snap: Vec::new(),
+            obj_buf,
+            obj_mats: vec![Mat4::IDENTITY; obj_bounds.len() + 1],
+            obj_bounds,
             live_params: [-1.0; 3],
             live_global: true,
             live_sph: Vec::new(),
@@ -1120,6 +1144,7 @@ impl Renderer {
                 (27, vk::DescriptorType::STORAGE_BUFFER, self.luxel_buf.buf),
                 (30, vk::DescriptorType::STORAGE_BUFFER, self.tri_buf.buf),
                 (33, vk::DescriptorType::STORAGE_BUFFER, self.budget_buf.buf),
+                (40, vk::DescriptorType::STORAGE_BUFFER, self.obj_buf.buf),
             ];
             let bi: Vec<[vk::DescriptorBufferInfo; 1]> = buf_infos
                 .iter()
@@ -1433,9 +1458,12 @@ impl Renderer {
                 d.cmd_set_scissor(cmd, 0, &[area]);
                 d.cmd_set_depth_bias(cmd, 1.0, 0.00002, 1.0);
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.p_shadow);
-                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(m));
                 for dr in &self.draws {
                     if dr.2[2] & (crate::world::MAT_TRANSLUCENT | crate::world::MAT_SKYBOX) == 0 {
+                        let mut spc = [0u8; 80];
+                        spc[..64].copy_from_slice(bytemuck::bytes_of(m));
+                        spc[64..68].copy_from_slice(&dr.2[3].to_le_bytes());
+                        d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE, 0, &spc);
                         d.cmd_draw_indexed(cmd, dr.1, 1, dr.0, 0, 0);
                     }
                 }
@@ -1656,10 +1684,11 @@ impl Renderer {
                     if fl & (crate::world::MAT_SKYBOX | crate::world::MAT_TRANSLUCENT) != 0 {
                         continue;
                     }
-                    let mut pc = [0u8; 80];
+                    let mut pc = [0u8; 96];
                     pc[..64].copy_from_slice(bytemuck::bytes_of(&rvp));
                     pc[64..76].copy_from_slice(bytemuck::cast_slice(&[dr.2[0], dr.2[1], fl]));
                     pc[76..80].copy_from_slice(bytemuck::bytes_of(&hz));
+                    pc[80..84].copy_from_slice(&dr.2[3].to_le_bytes());
                     d.cmd_push_constants(
                         cmd,
                         self.layout,
@@ -1899,6 +1928,31 @@ impl Renderer {
         Some(1.0 - self.direct_left as f32 / total as f32)
     }
 
+    pub fn set_objects(&mut self, mats: &[Mat4]) {
+        let n = mats.len().min(self.obj_bounds.len());
+        let mut moved: Vec<(Vec3, f32)> = Vec::new();
+        for i in 0..n {
+            if mats[i] != self.obj_mats[i + 1] {
+                let (c, r) = self.obj_bounds[i];
+                moved.push((self.obj_mats[i + 1].transform_point3(c), r));
+                moved.push((mats[i].transform_point3(c), r));
+                self.obj_mats[i + 1] = mats[i];
+            }
+        }
+        if moved.is_empty() {
+            return;
+        }
+        self.obj_buf.write(0, &self.obj_mats);
+        for (li, l) in self.lights.iter().enumerate() {
+            if l.kind == LightKind::Sun {
+                continue;
+            }
+            if moved.iter().any(|(c, r)| (*c - l.pos).length() < l.range + *r) {
+                self.dirty[li] = true;
+            }
+        }
+    }
+
     pub fn add_light(&mut self, l: crate::world::Light) -> Option<usize> {
         if (self.lights.len() + 1) * std::mem::size_of::<GpuLight>() > self.light_buf.size as usize {
             return None;
@@ -1997,7 +2051,7 @@ impl Renderer {
         ctx.destroy_image(self.lstate);
         ctx.destroy_image(self.lmask);
         ctx.destroy_image(self.lrest);
-        for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf, self.tri_buf, self.budget_buf] {
+        for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf, self.tri_buf, self.budget_buf, self.obj_buf] {
             ctx.destroy_buffer(b);
         }
         ctx
