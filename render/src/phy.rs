@@ -20,40 +20,49 @@ fn f32_at(b: &[u8], o: usize) -> Option<f32> {
 
 const M2I: f32 = 39.370079;
 
-fn parse_surface(d: &[u8], surf: usize, pieces: &mut Vec<Vec<Vec3>>) -> Option<()> {
-    let root = i32_at(d, surf + 32)? as usize;
-    let end = surf + root;
-    let mut pos = surf + 48;
-    while pos + 16 <= end.min(d.len()) {
-        let pt_off = i32_at(d, pos)?;
-        let flags = u32_at(d, pos + 8)?;
-        let size = ((flags >> 8) as usize) * 16;
-        let ntri = i32_at(d, pos + 12)? as u32 & 0xffff;
-        let mut ids: Vec<u32> = Vec::new();
-        for t in 0..ntri as usize {
-            let tb = pos + 16 + t * 16;
-            for e in 0..3 {
-                let ev = u32_at(d, tb + 4 + e * 4)?;
-                let pi = ev & 0xffff;
-                if !ids.contains(&pi) {
-                    ids.push(pi);
-                }
+fn parse_ledge(d: &[u8], pos: usize, pieces: &mut Vec<Vec<Vec3>>) -> Option<()> {
+    let pt_off = i32_at(d, pos)?;
+    let ntri = i32_at(d, pos + 12)? as u32 & 0xffff;
+    let mut ids: Vec<u32> = Vec::new();
+    for t in 0..ntri as usize {
+        let tb = pos + 16 + t * 16;
+        for e in 0..3 {
+            let pi = u32_at(d, tb + 4 + e * 4)? & 0xffff;
+            if !ids.contains(&pi) {
+                ids.push(pi);
             }
         }
-        let base = (pos as i64 + pt_off as i64) as usize;
-        let mut pts = Vec::with_capacity(ids.len());
-        for pi in ids {
-            let o = base + pi as usize * 16;
-            let (x, y, z) = (f32_at(d, o)?, f32_at(d, o + 4)?, f32_at(d, o + 8)?);
-            pts.push(Vec3::new(x, z, -y) * M2I);
-        }
-        if pts.len() >= 4 {
-            pieces.push(pts);
-        }
-        if size == 0 {
+    }
+    let base = (pos as i64 + pt_off as i64) as usize;
+    let mut pts = Vec::with_capacity(ids.len());
+    for pi in ids {
+        let o = base + pi as usize * 16;
+        let (x, y, z) = (f32_at(d, o)?, f32_at(d, o + 4)?, f32_at(d, o + 8)?);
+        pts.push(Vec3::new(x, z, -y) * M2I);
+    }
+    if pts.len() >= 4 {
+        pieces.push(pts);
+    }
+    Some(())
+}
+
+fn parse_surface(d: &[u8], surf: usize, pieces: &mut Vec<Vec<Vec3>>) -> Option<()> {
+    let root = surf + i32_at(d, surf + 32)? as usize;
+    let mut stack = vec![root];
+    let mut guard = 0;
+    while let Some(node) = stack.pop() {
+        guard += 1;
+        if guard > 100000 {
             break;
         }
-        pos += size;
+        let right = i32_at(d, node)?;
+        let ledge = i32_at(d, node + 4)?;
+        if right == 0 {
+            parse_ledge(d, (node as i64 + ledge as i64) as usize, pieces);
+        } else {
+            stack.push(node + 28);
+            stack.push((node as i64 + right as i64) as usize);
+        }
     }
     Some(())
 }

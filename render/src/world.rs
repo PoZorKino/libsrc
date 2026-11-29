@@ -777,6 +777,12 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
                 Some(ph) if !ph.pieces.is_empty() => ph.pieces.iter().map(|pc| pc.iter().map(|q| *q * *scale).collect()).collect(),
                 _ => vec![model.verts.iter().map(|v| v.pos * *scale).collect()],
             };
+            if std::env::var("SRCRENDER_PHYDBG").is_ok() && cls.starts_with("prop_physics") {
+                let bb = |it: &mut dyn Iterator<Item = Vec3>| it.fold((Vec3::splat(1e9), Vec3::splat(-1e9)), |(a, b), p| (a.min(p), b.max(p)));
+                let mb = bb(&mut model.verts.iter().map(|v| v.pos));
+                let pb = bb(&mut pieces.iter().flatten().copied());
+                eprintln!("phydbg {} mdl {:?} phy {:?} pieces {} mass {:?}", key, mb, pb, pieces.len(), phy.as_ref().map(|p| p.mass));
+            }
             let ev = |k: &str, d: f32| ent.and_then(|i| bsp.entities[i].get(k)).and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(d);
             let kind = if cls.starts_with("prop_physics") {
                 Some(ObjKind::Prop)
