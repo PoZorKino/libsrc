@@ -148,12 +148,17 @@ fn sun_cascade(p: vec3f) -> i32 {
     return -1;
 }
 
+fn row_len(m: mat4x4f, r: i32) -> f32 {
+    return length(vec3f(m[0][r], m[1][r], m[2][r]));
+}
+
 fn shadow_spot_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
     let layer = l.shadow;
     let m = shadow_mats[layer];
+    let m11 = row_len(m, 1);
     let res = f32(textureDimensions(shadow_2d).x);
     let c0 = m * vec4f(p, 1.0);
-    let texel_world = 2.0 * max(c0.w, 1.0) / (m[1][1] * res);
+    let texel_world = 2.0 * max(c0.w, 1.0) / (m11 * res);
     let pb = p + n * texel_world * 1.5;
     let c = m * vec4f(pb, 1.0);
     if (c.w <= 0.0) {
@@ -168,7 +173,7 @@ fn shadow_spot_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
     let near = l.cone.z;
     let far = l.cone.w;
     let ls = frame.shadow_params.x;
-    let uv_per_world = m[1][1] / (2.0 * zr);
+    let uv_per_world = m11 / (2.0 * zr);
     let search = clamp(ls * uv_per_world * 2.0, 2.0 / res, 0.03);
     var blockers = 0.0;
     var zb_sum = 0.0;
@@ -244,15 +249,16 @@ fn shadow_sun_soft(l: Light, p: vec3f, n: vec3f, noise: f32) -> f32 {
     let layer = l.shadow + ci;
     let m = shadow_mats[layer];
     let res = f32(textureDimensions(shadow_2d).x);
-    let texel_world = 2.0 / (m[0][0] * res);
+    let m00 = row_len(m, 0);
+    let texel_world = 2.0 / (m00 * res);
     let pb = p + n * texel_world * 1.5;
     let c = m * vec4f(pb, 1.0);
     let uv = c.xy * 0.5 + 0.5;
     if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || c.z > 1.0) {
         return 1.0;
     }
-    let range = -1.0 / m[2][2];
-    let uv_per_world = m[0][0] * 0.5;
+    let range = 1.0 / row_len(m, 2);
+    let uv_per_world = m00 * 0.5;
     let ang = frame.shadow_params.y;
     let search = clamp(ang * 300.0 * uv_per_world, 1.5 / res, 0.02);
     var blockers = 0.0;
@@ -388,4 +394,34 @@ fn scatter_local(o: vec3f, rd: vec3f, tmax: f32, noise: f32) -> vec3f {
         sum += l.color * acc * sigma / f32(SCATTER_STEPS);
     }
     return sum;
+}
+
+fn sky_visibility(p: vec3f, n: vec3f) -> f32 {
+    let cnt = i32(frame.fog_height.w);
+    if (cnt == 0 || (frame.counts.w & 2u) == 0u) {
+        return max(n.z * 0.5 + 0.5, 0.0);
+    }
+    let base = i32(frame.counts.z);
+    let res = f32(textureDimensions(shadow_2d).x);
+    var num = 0.0;
+    var den = 0.0;
+    for (var i = 0; i < cnt; i++) {
+        let m = shadow_mats[base + i];
+        let d = -normalize(vec3f(m[0][2], m[1][2], m[2][2]));
+        den += max(d.z, 0.0);
+        let w = max(dot(n, d), 0.0);
+        if (w <= 0.0) {
+            continue;
+        }
+        let tw = 2.0 / (row_len(m, 0) * res);
+        let pb = p + n * tw * 1.5 + d * tw;
+        let c = m * vec4f(pb, 1.0);
+        let uv = c.xy * 0.5 + 0.5;
+        var v = 1.0;
+        if (all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0)) && c.z <= 1.0) {
+            v = textureSampleCompareLevel(shadow_2d, samp_cmp, uv, base + i, c.z);
+        }
+        num += w * v;
+    }
+    return num / max(den, 1e-4);
 }

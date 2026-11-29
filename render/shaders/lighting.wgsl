@@ -9,7 +9,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let uv = (vec2f(id.xy) + 0.5) * frame.screen.zw;
     let ndc = uv * 2.0 - 1.0;
     let mode = frame.counts.y;
-    var color = frame.fog_color.rgb;
+    let pn0 = frame.inv_view_proj * vec4f(ndc, 1.0, 1.0);
+    let ray0 = normalize(pn0.xyz / pn0.w - frame.cam_pos.xyz);
+    let sky_t = saturate(ray0.z * 1.5);
+    var color = mix(vec3f(0.62, 0.70, 0.82), vec3f(0.22, 0.38, 0.72), sqrt(sky_t)) * frame.sky_ambient.w;
     var lin = 1e9;
     if (d > 0.0) {
         let wp = frame.inv_view_proj * vec4f(ndc, d, 1.0);
@@ -54,8 +57,23 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                     let sh = shadow_soft(l, p, n, noise);
                     direct += l.color * (lf.w * ndl * sh);
                 }
+                direct += frame.sky_ambient.rgb * sky_visibility(p, n);
             }
-            if (mode == 0u) {
+            if (mode == 6u) {
+                for (var i = 0u; i < frame.counts.x; i++) {
+                    let l = lights[i];
+                    if (l.kind == KIND_SUN && l.shadow >= 0) {
+                        let ci = sun_cascade(p);
+                        let m = shadow_mats[l.shadow + max(ci, 0)];
+                        let c = m * vec4f(p, 1.0);
+                        let suv = c.xy * 0.5 + 0.5;
+                        let res = f32(textureDimensions(shadow_2d).x);
+                        let st = textureLoad(shadow_2d, vec2i(clamp(suv * res, vec2f(0.0), vec2f(res - 1.0))), l.shadow + max(ci, 0), 0);
+                        color = vec3f(shadow_sun_soft(l, p, n, 0.5), shadow_hard(l, p), dot(n, -l.dir) * 0.5 + 0.5);
+                        if (id.x == 400u && id.y == 400u) { color = p * 0.001 + 0.5; }
+                    }
+                }
+            } else if (mode == 0u) {
                 color = albedo * baked;
             } else if (mode == 1u) {
                 color = albedo * (direct + frame.fog_color.w);

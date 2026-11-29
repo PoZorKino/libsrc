@@ -187,6 +187,8 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
     let mut lm_faces: Vec<LmFace> = Vec::new();
     let mut face_lm: HashMap<usize, usize> = HashMap::new();
 
+    let sky_faces = bsp.skybox_faces();
+    eprintln!("3d skybox faces: {}", sky_faces.len());
     let mut batches: HashMap<(u32, u32, u32), Vec<u32>> = HashMap::new();
     let mut vertices: Vec<Vertex> = Vec::new();
 
@@ -195,7 +197,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         for fi in model.first_face..model.first_face + model.num_faces {
             let fi = fi as usize;
             let f = &bsp.faces[fi];
-            if f.texinfo < 0 || f.dispinfo >= 0 {
+            if f.texinfo < 0 || (mi == 0 && sky_faces.contains(&fi)) {
                 continue;
             }
             let ti = &bsp.texinfos[f.texinfo as usize];
@@ -207,7 +209,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
             if lname.starts_with("tools/") {
                 continue;
             }
-            let key = *mat_cache.entry(lname.clone()).or_insert_with(|| match vmt::load(fs, &lname) {
+            let key = *mat_cache.entry(lname.clone()).or_insert_with(|| match load_mat(fs, &lname) {
                 Some(m) => {
                     let t1 = m.basetexture.as_deref().map(|b| tc.get(b)).unwrap_or(0);
                     let t2 = m.basetexture2.as_deref().map(|b| tc.get(b)).unwrap_or(u32::MAX);
@@ -262,6 +264,86 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                 None
             };
 
+            if f.dispinfo >= 0 {
+                let di = &bsp.dispinfos[f.dispinfo as usize];
+                if verts.len() != 4 {
+                    continue;
+                }
+                let start = Vec3::from(di.start);
+                let k0 = (0..4)
+                    .min_by(|&a, &b| {
+                        let da = (Vec3::from(verts[a]) - start).length_squared();
+                        let db = (Vec3::from(verts[b]) - start).length_squared();
+                        da.partial_cmp(&db).unwrap()
+                    })
+                    .unwrap();
+                let c: Vec<Vec3> = (0..4).map(|i| Vec3::from(verts[(k0 + i) % 4])).collect();
+                let ns = (1usize << di.power) + 1;
+                let base = vertices.len() as u32;
+                for y in 0..ns {
+                    let ty = y as f32 / (ns - 1) as f32;
+                    let e0 = c[0].lerp(c[1], ty);
+                    let e1 = c[3].lerp(c[2], ty);
+                    for x in 0..ns {
+                        let tx = x as f32 / (ns - 1) as f32;
+                        let flat = e0.lerp(e1, tx);
+                        let dv = bsp.dispverts.get(di.vert_start as usize + y * ns + x).copied();
+                        let (off, alpha) = dv.map(|d| (Vec3::from(d.vec) * d.dist, d.alpha / 255.0)).unwrap_or((Vec3::ZERO, 0.0));
+                        let fp: [f32; 3] = flat.into();
+                        let u = dot4(&ti.tex_vecs[0], fp) / tw;
+                        let vv = dot4(&ti.tex_vecs[1], fp) / th;
+                        let lmuv = match lm {
+                            Some((ox, oy)) => {
+                                let s = dot4(&ti.lm_vecs[0], fp) - f.lm_mins[0] as f32;
+                                let t = dot4(&ti.lm_vecs[1], fp) - f.lm_mins[1] as f32;
+                                [ox as f32 + s + 0.5, oy as f32 + t + 0.5]
+                            }
+                            None => [-1.0, -1.0],
+                        };
+                        vertices.push(Vertex {
+                            pos: (flat + off + origin).into(),
+                            normal: [0.0; 3],
+                            uv: [u, vv],
+                            lmuv,
+                            alpha,
+                        });
+                    }
+                }
+                let mut tris: Vec<u32> = Vec::new();
+                for y in 0..ns - 1 {
+                    for x in 0..ns - 1 {
+                        let i0 = base + (y * ns + x) as u32;
+                        let i1 = i0 + 1;
+                        let i2 = i0 + ns as u32;
+                        let i3 = i2 + 1;
+                        if (x + y) % 2 == 0 {
+                            tris.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+                        } else {
+                            tris.extend_from_slice(&[i0, i2, i3, i0, i3, i1]);
+                        }
+                    }
+                }
+                let mut acc = vec![Vec3::ZERO; ns * ns];
+                for t in tris.chunks(3) {
+                    let a = Vec3::from(vertices[t[0] as usize].pos);
+                    let b = Vec3::from(vertices[t[1] as usize].pos);
+                    let cc = Vec3::from(vertices[t[2] as usize].pos);
+                    let fnrm = (b - a).cross(cc - a);
+                    for &k in t {
+                        acc[(k - base) as usize] += fnrm;
+                    }
+                }
+                for (k, a) in acc.iter().enumerate() {
+                    let mut nn = a.normalize_or(n);
+                    if nn.dot(n) < 0.0 {
+                        nn = -nn;
+                    }
+                    vertices[base as usize + k].normal = nn.into();
+                }
+                batches.entry(key).or_default().extend_from_slice(&tris);
+                continue;
+            }
+
             let base = vertices.len() as u32;
             for v in &verts {
                 let u = dot4(&ti.tex_vecs[0], *v) / tw;
@@ -297,15 +379,10 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
                 for x in -1..=lf.w as i32 {
                     let cx = x.clamp(0, lf.w as i32 - 1) as usize;
                     let cy = y.clamp(0, lf.h as i32 - 1) as usize;
-                    let o = f.lightofs as usize + (cy * lf.w as usize + cx) * 4;
-                    if o + 4 > src.lighting.len() {
-                        continue;
-                    }
-                    let mut c = src.luxel(o);
+                    let li = cy * lf.w as usize + cx;
+                    let Some(mut c) = src.face_luxel(f, li) else { continue };
                     if let (Some(s), Some(sf)) = (sub, sf) {
-                        let so = sf.lightofs as usize + (cy * lf.w as usize + cx) * 4;
-                        if sf.lightofs >= 0 && so + 4 <= s.lighting.len() {
-                            let b = s.luxel(so);
+                        if let Some(b) = s.face_luxel(&sf, li) {
                             for k in 0..3 {
                                 c[k] = (c[k] - b[k]).max(0.0);
                             }
@@ -411,6 +488,12 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         num_faces: 0,
     });
 
+    let mut gmin = Vec3::splat(f32::MAX);
+    let mut gmax = Vec3::splat(f32::MIN);
+    for v in &vertices {
+        gmin = gmin.min(Vec3::from(v.pos));
+        gmax = gmax.max(Vec3::from(v.pos));
+    }
     if !tc.missing.is_empty() {
         tc.missing.sort();
         tc.missing.dedup();
@@ -438,7 +521,20 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         lights,
         sky_ambient,
         spawn,
-        mins: Vec3::from(m0.mins),
-        maxs: Vec3::from(m0.maxs),
+        mins: if gmin.x <= gmax.x { gmin } else { Vec3::from(m0.mins) },
+        maxs: if gmin.x <= gmax.x { gmax } else { Vec3::from(m0.maxs) },
     }
+}
+
+fn load_mat(fs: &GameFs, name: &str) -> Option<vmt::Material> {
+    if let Some(m) = vmt::load(fs, name) {
+        return Some(m);
+    }
+    let rest = name.strip_prefix("maps/")?.split_once('/')?.1;
+    let mut s = rest.trim_end_matches("_wvt_patch").to_string();
+    let parts: Vec<&str> = s.rsplitn(4, '_').collect();
+    if parts.len() == 4 && parts[..3].iter().all(|p| p.parse::<f32>().is_ok()) {
+        s = parts[3].to_string();
+    }
+    vmt::load(fs, &s)
 }

@@ -10,10 +10,10 @@ use std::ffi::CStr;
 
 pub const NEAR: f32 = 4.0;
 const SHADOW_RES: u32 = 2048;
-const CUBE_RES: u32 = 1024;
 const MAX_SPOTS: usize = 24;
-const MAX_CUBES: usize = 24;
+const MAX_CUBES: usize = 128;
 const CASCADES: usize = 4;
+const SKY_DIRS: u32 = 16;
 const VOL_DIMS: [u32; 3] = [240, 136, 160];
 
 const COLOR_FMT_ALBEDO: vk::Format = vk::Format::R8G8B8A8_SRGB;
@@ -95,6 +95,9 @@ pub struct Params {
     pub light_size: f32,
     pub sun_angle: f32,
     pub ambient: f32,
+    pub sky: f32,
+    pub raw: bool,
+    pub aces: bool,
 }
 
 impl Default for Params {
@@ -111,6 +114,9 @@ impl Default for Params {
             light_size: 6.0,
             sun_angle: 0.01,
             ambient: 0.02,
+            sky: 1.0,
+            raw: false,
+            aces: false,
         }
     }
 }
@@ -176,6 +182,10 @@ pub struct Renderer {
     scene_radius: f32,
     frame_index: u64,
     prev_view_proj: Mat4,
+    pub last_layer_mats: Vec<Mat4>,
+    sky_base: u32,
+    sky_mats: Vec<Mat4>,
+    sky_dirty: bool,
 }
 
 fn spv(name: &str) -> &'static [u8] {
@@ -388,7 +398,24 @@ impl Renderer {
                 _ => {}
             }
         }
-        eprintln!("shadows: {} 2d layers, {} cubes", n_layers, n_cubes);
+        let sky_n = if world.sky_ambient.max_element() > 0.0 { SKY_DIRS } else { 0 };
+        let sky_base = n_layers;
+        n_layers += sky_n;
+        let center = (world.mins + world.maxs) * 0.5;
+        let radius = (world.maxs - world.mins).length() * 0.5 + 16.0;
+        let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
+        let sky_mats: Vec<Mat4> = (0..sky_n)
+            .map(|i| {
+                let z = 0.08 + 0.92 * (i as f32 + 0.5) / sky_n as f32;
+                let r = (1.0 - z * z).sqrt();
+                let ph = i as f32 * golden;
+                let d = Vec3::new(r * ph.cos(), r * ph.sin(), z);
+                let up = if d.z.abs() > 0.99 { Vec3::X } else { Vec3::Z };
+                let view = Mat4::look_to_rh(center + d * radius, -d, up);
+                Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.0, radius * 2.0) * view
+            })
+            .collect();
+        eprintln!("shadows: {} 2d layers ({} sky), {} cubes", n_layers, sky_n, n_cubes);
 
         let mut sd = ImageDesc::d2(DEPTH_FMT, SHADOW_RES, SHADOW_RES, U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED);
         sd.layers = n_layers.max(1);
@@ -397,7 +424,8 @@ impl Renderer {
         let shadow2d_views = (0..sd.layers)
             .map(|i| ctx.view(&shadow2d, vk::ImageViewType::TYPE_2D, i, 1))
             .collect::<Result<Vec<_>>>()?;
-        let mut cd = ImageDesc::d2(DEPTH_FMT, CUBE_RES, CUBE_RES, U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED);
+        let cube_res = if n_cubes <= 24 { 1024 } else { 512 };
+        let mut cd = ImageDesc::d2(DEPTH_FMT, cube_res, cube_res, U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED);
         cd.layers = 6 * n_cubes.max(1);
         cd.cube = true;
         cd.view_type = vk::ImageViewType::CUBE_ARRAY;
@@ -732,6 +760,10 @@ impl Renderer {
             scene_radius: (world.maxs - world.mins).length() * 0.5,
             frame_index: 0,
             prev_view_proj: Mat4::IDENTITY,
+            last_layer_mats: vec![],
+            sky_base,
+            sky_mats,
+            sky_dirty: true,
         };
         r.write_sets();
         eprintln!("renderer ready in {:.2}s", t0.elapsed().as_secs_f32());
@@ -923,7 +955,7 @@ impl Renderer {
                     if self.dirty[i] {
                         for (f, m) in Self::cube_faces(l.pos, near, far).iter().enumerate() {
                             let layer = k * 6 + f as u32;
-                            passes.push((self.cube_views[layer as usize], self.cube.image, layer, *m, CUBE_RES, true));
+                            passes.push((self.cube_views[layer as usize], self.cube.image, layer, *m, self.cube.extent.width, true));
                         }
                     }
                     (k as i32, l.kind)
@@ -958,6 +990,14 @@ impl Renderer {
             });
         }
         let _ = sun_dir;
+        for (i, m) in self.sky_mats.iter().enumerate() {
+            let layer = self.sky_base + i as u32;
+            layer_mats[layer as usize] = *m;
+            if self.sky_dirty {
+                passes.push((self.shadow2d_views[layer as usize], self.shadow2d.image, layer, *m, SHADOW_RES, false));
+            }
+        }
+        self.sky_dirty = false;
         for dflag in self.dirty.iter_mut() {
             *dflag = false;
         }
@@ -965,6 +1005,7 @@ impl Renderer {
             self.light_buf.write(0, &gpu_lights);
         }
         self.mat_buf.write(0, &layer_mats);
+        self.last_layer_mats = layer_mats.clone();
 
         let parity = (self.frame_index & 1) as usize;
         let mut flags = 0u32;
@@ -976,6 +1017,12 @@ impl Renderer {
         }
         if self.has_indirect {
             flags |= 4;
+        }
+        if p.raw {
+            flags |= 8;
+        }
+        if p.aces {
+            flags |= 16;
         }
         let ubo = FrameUbo {
             view_proj: vp,
@@ -992,12 +1039,12 @@ impl Renderer {
                 (self.frame_index % 1024) as f32,
                 if self.frame_index == 0 { 1.0 } else { 0.15 },
             ),
-            counts: [self.lights.len() as u32, p.mode, 0, flags],
+            counts: [self.lights.len() as u32, p.mode, self.sky_base, flags],
             cascade_splits: Vec4::from(splits),
             fog_color: Vec4::new(0.02, 0.025, 0.03, p.ambient),
             shadow_params: Vec4::new(p.light_size, p.sun_angle, 1.0, NEAR),
-            sky_ambient: (self.sky_ambient + Vec3::splat(0.02)).extend(0.0),
-            fog_height: Vec4::new(self.scene_center.z - self.scene_radius, 0.0, p.fog_ambient, 0.0),
+            sky_ambient: (self.sky_ambient + Vec3::splat(0.02)).extend(p.sky),
+            fog_height: Vec4::new(self.scene_center.z - self.scene_radius, 0.0, p.fog_ambient, self.sky_mats.len() as f32),
         };
         self.frame_buf.write(0, &[ubo]);
         self.prev_view_proj = vp;
@@ -1116,6 +1163,62 @@ impl Renderer {
             d.end_command_buffer(cmd)?;
         }
         self.frame_index += 1;
+        Ok(())
+    }
+
+    pub fn dump_shadow_layer(&self, layer: u32, path: &std::path::Path) -> Result<()> {
+        let res = self.shadow2d.extent.width;
+        let size = (res * res * 4) as u64;
+        let buf = self.ctx.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuToCpu, "dump")?;
+        self.ctx.one_time(|cmd| unsafe {
+            self.ctx.barrier(cmd, self.shadow2d.image, vk::ImageAspectFlags::DEPTH, vk::ImageLayout::READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, layer, 1);
+            self.ctx.device.cmd_copy_image_to_buffer(
+                cmd,
+                self.shadow2d.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buf.buf,
+                &[vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::DEPTH,
+                        mip_level: 0,
+                        base_array_layer: layer,
+                        layer_count: 1,
+                    },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D { width: res, height: res, depth: 1 },
+                }],
+            );
+            self.ctx.barrier(cmd, self.shadow2d.image, vk::ImageAspectFlags::DEPTH, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::READ_ONLY_OPTIMAL, layer, 1);
+        })?;
+        let px: &[f32] = unsafe { std::slice::from_raw_parts(buf.ptr() as *const f32, (res * res) as usize) };
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for &v in px {
+            if v < 1.0 {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        eprintln!("shadow layer {} depth range {} .. {}", layer, lo, hi);
+        if let Ok(pr) = std::env::var("SRCRENDER_PROBE") {
+            let v: Vec<f32> = pr.split(',').filter_map(|t| t.parse().ok()).collect();
+            let m = self.last_layer_mats[layer as usize];
+            let c = m * Vec4::new(v[0], v[1], v[2], 1.0);
+            let u = c.x * 0.5 + 0.5;
+            let vv = c.y * 0.5 + 0.5;
+            let tx = ((u * res as f32) as i64).clamp(0, res as i64 - 1) as usize;
+            let ty = ((vv * res as f32) as i64).clamp(0, res as i64 - 1) as usize;
+            let ty2 = res as usize - 1 - ty;
+            eprintln!("probe uv {} {} depth {} stored {} flipped {}", u, vv, c.z, px[ty * res as usize + tx], px[ty2 * res as usize + tx]);
+        }
+        let img: Vec<u8> = px.iter().map(|&v| if v >= 1.0 { 255 } else { ((v - lo) / (hi - lo).max(1e-6) * 230.0) as u8 }).collect();
+        let f = std::fs::File::create(path)?;
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(f), res, res);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.write_header()?.write_image_data(&img)?;
+        self.ctx.destroy_buffer(buf);
         Ok(())
     }
 

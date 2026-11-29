@@ -85,6 +85,8 @@ fn parse_args() -> Result<Args> {
             "--exposure" => a.params.exposure = next(&mut i)?.parse()?,
             "--fog" => a.params.fog_density = next(&mut i)?.parse()?,
             "--nofog" => a.params.fog = false,
+            "--raw" => a.params.raw = true,
+            "--aces" => a.params.aces = true,
             "--noshadows" => a.params.shadows = false,
             "--light-size" => a.params.light_size = next(&mut i)?.parse()?,
             "--indirect-scale" => a.params.indirect_scale = next(&mut i)?.parse()?,
@@ -157,7 +159,7 @@ fn initial_camera(a: &Args, w: &world::World) -> Camera {
 
 fn apply_spots(w: &mut world::World, spots: &[[f32; 7]], dim: f32) {
     for (i, l) in w.lights.iter_mut().enumerate() {
-        if !spots.iter().any(|s| s[0] as usize == i) {
+        if !spots.iter().any(|s| s[0] as usize == i) && l.kind != world::LightKind::Sun {
             l.color *= dim;
         }
     }
@@ -236,6 +238,9 @@ fn run_shot(a: &Args) -> Result<()> {
     eprintln!("{} frames in {:.2} ms/frame", a.frames + warm, t.elapsed().as_secs_f32() * 1000.0 / (a.frames + warm) as f32);
     if a.sweep.is_some() {
         return Ok(());
+    }
+    if let Ok(l) = std::env::var("SRCRENDER_DUMP_SHADOW") {
+        r.dump_shadow_layer(l.parse()?, std::path::Path::new("shots/shadow_dump.png"))?;
     }
     save_png(&r, &out, a.width, a.height, a.shot.as_ref().unwrap())
 }
@@ -423,6 +428,7 @@ impl App {
             KeyCode::Digit6 => self.params.mode = 5,
             KeyCode::KeyF => self.params.fog = !self.params.fog,
             KeyCode::KeyT => self.params.shadows = !self.params.shadows,
+            KeyCode::KeyY => self.params.aces = !self.params.aces,
             KeyCode::BracketRight => self.params.fog_density *= 1.25,
             KeyCode::BracketLeft => self.params.fog_density /= 1.25,
             KeyCode::Equal => self.params.exposure *= 1.15,

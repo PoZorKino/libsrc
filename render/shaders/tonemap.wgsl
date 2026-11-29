@@ -16,6 +16,16 @@ fn aces(x: vec3f) -> vec3f {
 
 @fragment
 fn fs(i: TOut) -> @location(0) vec4f {
-    let c = textureLoad(hdr_in, vec2i(i.pos.xy), 0).rgb * frame.params.x;
-    return vec4f(aces(c), 1.0);
+    let raw = textureLoad(hdr_in, vec2i(i.pos.xy), 0).rgb;
+    if (frame.counts.y == 6u) {
+        return vec4f(raw, 1.0);
+    }
+    if ((frame.counts.w & 8u) != 0u) {
+        return vec4f(raw * frame.params.x, 1.0);
+    }
+    let c = raw * frame.params.x;
+    if ((frame.counts.w & 16u) != 0u) {
+        return vec4f(aces(c), 1.0);
+    }
+    return vec4f(saturate(c), 1.0);
 }

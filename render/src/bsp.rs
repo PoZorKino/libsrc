@@ -113,8 +113,26 @@ pub struct DispVert {
     pub alpha: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Node {
+    pub plane: i32,
+    pub children: [i32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Leaf {
+    pub contents: i32,
+    pub cluster: i16,
+    pub area: i16,
+    pub first_face: u16,
+    pub num_faces: u16,
+}
+
 pub struct Bsp {
     pub version: i32,
+    pub nodes: Vec<Node>,
+    pub leafs: Vec<Leaf>,
+    pub leaffaces: Vec<u16>,
     pub entities: Vec<Entity>,
     pub planes: Vec<Plane>,
     pub vertices: Vec<[f32; 3]>,
@@ -312,8 +330,21 @@ impl Bsp {
             })
             .collect();
 
+        let nodes = chunks(l.get(5), 32, |c| Node { plane: rd_i32(c, 0), children: [rd_i32(c, 4), rd_i32(c, 8)] });
+        let leaf_size = if l.version(10) == 0 { 56 } else { 32 };
+        let leafs = chunks(l.get(10), leaf_size, |c| Leaf {
+            contents: rd_i32(c, 0),
+            cluster: rd_i16(c, 4),
+            area: rd_i16(c, 6) & 0x1ff,
+            first_face: rd_u16(c, 20),
+            num_faces: rd_u16(c, 22),
+        });
+        let leaffaces = chunks(l.get(16), 2, |c| rd_u16(c, 0));
         Ok(Bsp {
             version,
+            nodes,
+            leafs,
+            leaffaces,
             entities,
             planes,
             vertices,
@@ -355,6 +386,36 @@ impl Bsp {
         self.texnames.get(td.name_id as usize).map(|s| s.as_str()).unwrap_or("")
     }
 
+    pub fn face_luxel(&self, f: &Face, idx: usize) -> Option<[f32; 3]> {
+        if f.lightofs < 0 {
+            return None;
+        }
+        let n = ((f.lm_size[0] + 1) * (f.lm_size[1] + 1)) as usize;
+        let bump = f.texinfo >= 0 && self.texinfos[f.texinfo as usize].flags & SURF_BUMPLIGHT != 0;
+        let per_style = n * if bump { 4 } else { 1 };
+        let mut c = [0f32; 3];
+        let mut any = false;
+        for (k, &st) in f.styles.iter().enumerate() {
+            if st == 255 {
+                break;
+            }
+            let o = f.lightofs as usize + (k * per_style + idx) * 4;
+            if o + 4 > self.lighting.len() {
+                break;
+            }
+            let v = self.luxel(o);
+            for j in 0..3 {
+                c[j] += v[j];
+            }
+            any = true;
+        }
+        if any {
+            Some(c)
+        } else {
+            None
+        }
+    }
+
     pub fn luxel(&self, ofs: usize) -> [f32; 3] {
         let b = &self.lighting[ofs..ofs + 4];
         let s = 2f32.powi(b[3] as i8 as i32) / 255.0;
@@ -368,5 +429,69 @@ pub fn parse_vec3(s: &str) -> Option<[f32; 3]> {
         Some([v[0], v[1], v[2]])
     } else {
         None
+    }
+}
+
+impl Bsp {
+    pub fn leaf_at(&self, p: [f32; 3]) -> Option<usize> {
+        let mut n: i32 = 0;
+        let mut guard = 0;
+        while n >= 0 {
+            let node = self.nodes.get(n as usize)?;
+            let pl = self.planes.get(node.plane as usize)?;
+            let d = pl.normal[0] * p[0] + pl.normal[1] * p[1] + pl.normal[2] * p[2] - pl.dist;
+            n = if d >= 0.0 { node.children[0] } else { node.children[1] };
+            guard += 1;
+            if guard > 100000 {
+                return None;
+            }
+        }
+        Some((-n - 1) as usize)
+    }
+
+    pub fn skybox_faces(&self) -> std::collections::HashSet<usize> {
+        let mut out = std::collections::HashSet::new();
+        let Some(cam) = self.entities.iter().find(|e| e.get("classname").map(|c| c == "sky_camera").unwrap_or(false)) else {
+            return out;
+        };
+        let Some(o) = cam.get("origin").and_then(|s| parse_vec3(s)) else { return out };
+        let Some(li) = self.leaf_at(o) else { return out };
+        let area = self.leafs[li].area;
+        if area <= 0 {
+            return out;
+        }
+        for (fi, f) in self.faces.iter().enumerate() {
+            if f.dispinfo >= 0 {
+                let v = self.face_verts(f);
+                if v.is_empty() {
+                    continue;
+                }
+                let mut c = [0f32; 3];
+                for p in &v {
+                    for k in 0..3 {
+                        c[k] += p[k] / v.len() as f32;
+                    }
+                }
+                let pl = &self.planes[f.plane as usize];
+                for k in 0..3 {
+                    c[k] += pl.normal[k] * if f.side != 0 { -1.0 } else { 1.0 };
+                }
+                if let Some(li) = self.leaf_at(c) {
+                    if self.leafs[li].area == area {
+                        out.insert(fi);
+                    }
+                }
+            }
+        }
+        for l in &self.leafs {
+            if l.area == area {
+                for k in 0..l.num_faces as usize {
+                    if let Some(&f) = self.leaffaces.get(l.first_face as usize + k) {
+                        out.insert(f as usize);
+                    }
+                }
+            }
+        }
+        out
     }
 }
