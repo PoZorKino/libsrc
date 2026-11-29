@@ -1199,7 +1199,7 @@ impl Renderer {
                 d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(area).layer_count(1).depth_attachment(&da));
                 d.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: *res as f32, height: *res as f32, min_depth: 0.0, max_depth: 1.0 }]);
                 d.cmd_set_scissor(cmd, 0, &[area]);
-                d.cmd_set_depth_bias(cmd, 1.0, 0.0, 1.5);
+                d.cmd_set_depth_bias(cmd, 1.0, 0.00002, 1.0);
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.p_shadow);
                 d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(m));
                 for dr in &self.draws {
