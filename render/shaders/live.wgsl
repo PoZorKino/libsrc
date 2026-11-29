@@ -8,8 +8,13 @@ struct Luxel {
 struct LPC {
     count: u32,
     stride: u32,
-    sky_rays: u32,
     seed: u32,
+    nsph: u32,
+    budget: u32,
+    tier: u32,
+    goal: u32,
+    period: u32,
+    sph: array<vec4f, 6>,
 }
 
 var<push_constant> lpc: LPC;
@@ -27,6 +32,10 @@ struct Tri {
 
 @group(0) @binding(30) var<storage, read> tris: array<Tri>;
 @group(0) @binding(31) var bounce_out: texture_storage_2d<rgba32float, read_write>;
+@group(0) @binding(33) var<storage, read_write> budget_ctr: array<atomic<u32>, 4>;
+@group(0) @binding(34) var lstate_out: texture_storage_2d<rg32uint, read_write>;
+@group(0) @binding(36) var lmask_out: texture_storage_2d<rgba32float, read_write>;
+@group(0) @binding(38) var lrest_out: texture_storage_2d<rgba32float, read_write>;
 
 fn visible(o: vec3f, d: vec3f, tmax: f32) -> bool {
     var rq: ray_query;
@@ -73,6 +82,30 @@ fn basis_of(n: vec3f) -> mat3x3f {
     return mat3x3f(tu, tv, n);
 }
 
+fn lum(c: vec3f) -> f32 {
+    return max(c.x, max(c.y, c.z));
+}
+
+fn light_vis(l: Light, ro: vec3f, n: vec3f, seed: ptr<function, u32>) -> f32 {
+    if (l.kind == KIND_SUN) {
+        if (dot(n, -l.dir) <= -0.05) {
+            return 0.0;
+        }
+        let b = basis_of(-l.dir);
+        let r = sqrt(rnd(seed)) * frame.shadow_params.y;
+        let ph = 6.2831853 * rnd(seed);
+        let d = normalize(b[2] + b[0] * (r * cos(ph)) + b[1] * (r * sin(ph)));
+        return select(0.0, 1.0, visible(ro, d, 1e5));
+    }
+    let dv = l.pos - ro;
+    if (dot(dv, dv) > l.range * l.range || dot(n, dv) <= 0.0) {
+        return 0.0;
+    }
+    let jit = (vec3f(rnd(seed), rnd(seed), rnd(seed)) - 0.5) * frame.shadow_params.x;
+    let tp = l.pos + jit;
+    return select(0.0, 1.0, visible(ro, normalize(tp - ro), max(length(tp - ro) - 1.0, 0.2)));
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn direct(@builtin(global_invocation_id) id: vec3u) {
     let idx = id.x + id.y * lpc.stride;
@@ -81,52 +114,88 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
     }
     let lx = luxels[idx];
     let px = vec2i(i32(lx.xy & 0xffffu), i32(lx.xy >> 16u));
+    let rest0 = textureLoad(lrest_out, px);
+    var cnt = u32(rest0.a + 0.5);
+    var reset = (lpc.nsph & 0x100u) != 0u;
+    let ns = min(lpc.nsph & 0xffu, 6u);
+    for (var i = 0u; i < ns; i++) {
+        let sp = lpc.sph[i];
+        if (distance(lx.pos, sp.xyz) < sp.w + lx.pad + 4.0) {
+            reset = true;
+        }
+    }
+    if (reset) {
+        cnt = 0u;
+    }
+    if (cnt >= lpc.goal || cnt > lpc.tier) {
+        return;
+    }
+    if (atomicAdd(&budget_ctr[0], 1u) >= lpc.budget) {
+        if (reset) {
+            textureStore(lrest_out, px, vec4f(rest0.rgb, 0.0));
+        }
+        return;
+    }
     let n = lx.n;
+    let nl = frame.counts.x;
+    var st = textureLoad(lstate_out, px).xy;
+    if (cnt == 0u) {
+        var bi = vec4u(0xffffu);
+        var bs = vec4f(0.0);
+        for (var i = 0u; i < min(nl, 0xffffu); i++) {
+            let sc = lum(unshadowed(lights[i], lx.pos, n));
+            if (sc <= bs.w) {
+                continue;
+            }
+            if (sc > bs.x) {
+                bs = vec4f(sc, bs.xyz);
+                bi = vec4u(i, bi.xyz);
+            } else if (sc > bs.y) {
+                bs = vec4f(bs.x, sc, bs.yz);
+                bi = vec4u(bi.x, i, bi.yz);
+            } else if (sc > bs.z) {
+                bs = vec4f(bs.xy, sc, bs.z);
+                bi = vec4u(bi.xy, i, bi.z);
+            } else {
+                bs.w = sc;
+                bi.w = i;
+            }
+        }
+        st = vec2u(bi.x | (bi.y << 16u), bi.z | (bi.w << 16u));
+        textureStore(lstate_out, px, vec4u(st, 0u, 0u));
+    }
     var seed = hash(idx * 9781u + lpc.seed * 6151u + 3u);
     let tb = basis_of(n);
     let jx = (rnd(&seed) - 0.5) * lx.pad;
     let jy = (rnd(&seed) - 0.5) * lx.pad;
     let p = lx.pos + tb[0] * jx + tb[1] * jy;
     let ro = snap(p, n);
+    let wgt = 1.0 / f32(cnt + 1u);
+    var mk = textureLoad(lmask_out, px);
+    if (cnt == 0u) {
+        mk = vec4f(0.0);
+    }
     var c = vec3f(0.0);
-    let nl = frame.counts.x;
-    let spread = frame.shadow_params.y;
-    let lsz = frame.shadow_params.x;
     for (var i = 0u; i < nl; i++) {
         let l = lights[i];
-        if (l.kind == KIND_SUN) {
-            let b = basis_of(-l.dir);
-            let r = sqrt(rnd(&seed)) * spread;
-            let ph = 6.2831853 * rnd(&seed);
-            let d = normalize(b[2] + b[0] * (r * cos(ph)) + b[1] * (r * sin(ph)));
-            let ndl = dot(n, -l.dir);
-            if (ndl > 0.0 && visible(ro, d, 1e5)) {
-                c += l.color * ndl;
+        var slot = 4u;
+        for (var j = 0u; j < 4u; j++) {
+            if (slot_of(st, j) == i) {
+                slot = j;
             }
+        }
+        if (slot < 4u) {
+            mk[slot] = mix(mk[slot], light_vis(l, ro, n, &seed), wgt);
             continue;
         }
-        let dv = l.pos - p;
-        let dist2 = dot(dv, dv);
-        if (dist2 > l.range * l.range) {
+        let u = unshadowed(l, p, n);
+        if (lum(u) <= 0.0) {
             continue;
         }
-        let lf = light_falloff(l, p);
-        if (lf.w <= 0.0) {
-            continue;
-        }
-        let ndl = dot(n, lf.xyz);
-        if (ndl <= 0.0) {
-            continue;
-        }
-        let jit = (vec3f(rnd(&seed), rnd(&seed), rnd(&seed)) - 0.5) * lsz;
-        let tp = l.pos + jit;
-        if (visible(ro, normalize(tp - ro), max(length(tp - ro) - 1.0, 0.2))) {
-            c += l.color * (lf.w * ndl);
-        }
+        c += u * light_vis(l, ro, n, &seed);
     }
     let sky = frame.sky_ambient.rgb;
     if (max(sky.x, max(sky.y, sky.z)) > 0.0) {
-        let b = basis_of(n);
         let rays = 8u;
         var hits = 0.0;
         for (var k = 0u; k < rays; k++) {
@@ -134,19 +203,27 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
             let r2 = rnd(&seed);
             let rr = sqrt(r1);
             let ph = 6.2831853 * r2;
-            let d = normalize(b[0] * (rr * cos(ph)) + b[1] * (rr * sin(ph)) + n * sqrt(max(1.0 - r1, 0.0)));
+            let d = normalize(tb[0] * (rr * cos(ph)) + tb[1] * (rr * sin(ph)) + n * sqrt(max(1.0 - r1, 0.0)));
             if (visible(ro, d, 1e5)) {
                 hits += 1.0;
             }
         }
         c += sky * (hits / f32(rays));
     }
-    let k = f32(lpc.sky_rays);
-    var res = c;
-    if (lpc.sky_rays > 0u) {
-        res = mix(textureLoad(live_out, px).rgb, c, 1.0 / (k + 1.0));
+    var rest = c;
+    if (cnt > 0u) {
+        rest = mix(rest0.rgb, c, wgt);
     }
-    textureStore(live_out, px, vec4f(res, 1.0));
+    var tot = rest;
+    for (var j = 0u; j < 4u; j++) {
+        let li = slot_of(st, j);
+        if (li < nl) {
+            tot += unshadowed(lights[li], lx.pos, n) * mk[j];
+        }
+    }
+    textureStore(lmask_out, px, mk);
+    textureStore(lrest_out, px, vec4f(rest, f32(cnt + 1u)));
+    textureStore(live_out, px, vec4f(tot, 1.0));
 }
 
 fn total_at(uv: vec2f) -> vec3f {
@@ -157,6 +234,9 @@ fn total_at(uv: vec2f) -> vec3f {
 fn bounce(@builtin(global_invocation_id) id: vec3u) {
     let idx = id.x + id.y * lpc.stride;
     if (idx >= lpc.count) {
+        return;
+    }
+    if (((idx / 64u + lpc.seed) % lpc.period) != 0u) {
         return;
     }
     let lx = luxels[idx];
@@ -197,11 +277,7 @@ fn bounce(@builtin(global_invocation_id) id: vec3u) {
     let cur = sum / f32(rays);
     let px = vec2i(i32(lx.xy & 0xffffu), i32(lx.xy >> 16u));
     let prev = textureLoad(bounce_out, px);
-    let k = f32(lpc.sky_rays);
-    let blend = 1.0 / (k + 1.0);
-    var res = cur;
-    if (lpc.sky_rays > 0u) {
-        res = mix(prev.rgb, cur, blend);
-    }
-    textureStore(bounce_out, px, vec4f(res, 1.0));
+    let blend = max(1.0 / (prev.a + 1.0), 1.0 / 24.0);
+    let res = mix(prev.rgb, cur, blend);
+    textureStore(bounce_out, px, vec4f(res, min(prev.a + 1.0, 1000.0)));
 }

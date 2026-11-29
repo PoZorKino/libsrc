@@ -176,6 +176,21 @@ struct Targets {
     refl_depth: Image,
 }
 
+const LIVE_TARGET: u32 = 96;
+
+fn live_key(l: &crate::world::Light) -> [f32; 18] {
+    let kind = match l.kind {
+        LightKind::Point => 0.0,
+        LightKind::Spot => 1.0,
+        LightKind::Sun => 2.0,
+        LightKind::Surface => 3.0,
+    };
+    [
+        l.pos.x, l.pos.y, l.pos.z, l.dir.x, l.dir.y, l.dir.z, l.color.x, l.color.y, l.color.z, l.atten.x, l.atten.y, l.atten.z, l.stopdot, l.stopdot2,
+        l.exponent, l.range, kind, 0.0,
+    ]
+}
+
 pub struct Renderer {
     pub ctx: Ctx,
     set_layouts: [vk::DescriptorSetLayout; 2],
@@ -193,13 +208,22 @@ pub struct Renderer {
     p_bounce: vk::Pipeline,
     tri_buf: Buffer,
     live2: Image,
-    bounce_frames: u32,
-    live_frames: u32,
+    lstate: Image,
+    lmask: Image,
+    lrest: Image,
+    budget_buf: Buffer,
+    live_snap: Vec<[f32; 18]>,
+    live_global: bool,
+    live_sph: Vec<[f32; 4]>,
+    tier_frames: u32,
+    direct_left: u32,
+    bounce_left: u32,
+    live_budget: u32,
+    bounce_budget: u32,
     accel: crate::rt::Accel,
     luxel_buf: Buffer,
     luxel_count: u32,
     live: Image,
-    live_dirty: bool,
     p_tonemap: vk::Pipeline,
     vbuf: Buffer,
     ibuf: Buffer,
@@ -657,6 +681,13 @@ impl Renderer {
             T::STORAGE_BUFFER,
             T::STORAGE_IMAGE,
             T::SAMPLED_IMAGE,
+            T::STORAGE_BUFFER,
+            T::STORAGE_IMAGE,
+            T::SAMPLED_IMAGE,
+            T::STORAGE_IMAGE,
+            T::SAMPLED_IMAGE,
+            T::STORAGE_IMAGE,
+            T::SAMPLED_IMAGE,
         ];
         let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let (set_layouts, layout, pool, sets0, set1) = unsafe {
@@ -694,10 +725,10 @@ impl Renderer {
             )?;
             let sizes = [
                 vk::DescriptorPoolSize { ty: T::UNIFORM_BUFFER, descriptor_count: 4 },
-                vk::DescriptorPoolSize { ty: T::STORAGE_BUFFER, descriptor_count: 8 },
+                vk::DescriptorPoolSize { ty: T::STORAGE_BUFFER, descriptor_count: 32 },
                 vk::DescriptorPoolSize { ty: T::SAMPLED_IMAGE, descriptor_count: 64 + ntex },
                 vk::DescriptorPoolSize { ty: T::SAMPLER, descriptor_count: 16 },
-                vk::DescriptorPoolSize { ty: T::STORAGE_IMAGE, descriptor_count: 16 },
+                vk::DescriptorPoolSize { ty: T::STORAGE_IMAGE, descriptor_count: 48 },
                 vk::DescriptorPoolSize { ty: T::ACCELERATION_STRUCTURE_KHR, descriptor_count: 4 },
             ];
             let pool = ctx
@@ -832,7 +863,19 @@ impl Renderer {
             &ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
             "live bounce",
         )?;
+        let lusage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let lstate = ctx.image(&ImageDesc::d2(vk::Format::R32G32_UINT, world.live_size.0, world.live_size.1, lusage), "live state")?;
+        let lmask = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "live mask")?;
+        let lrest = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "live rest")?;
+        let budget_buf = ctx.buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuOnly, "live budget")?;
         ctx.one_time(|cmd| unsafe {
+            let whole = [vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }];
+            ctx.img_barrier(cmd, &lstate, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+            ctx.device.cmd_clear_color_image(cmd, lstate.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { uint32: [u32::MAX; 4] }, &whole);
+            for im in [&lmask, &lrest] {
+                ctx.img_barrier(cmd, im, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+                ctx.device.cmd_clear_color_image(cmd, im.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0; 4] }, &whole);
+            }
             ctx.img_barrier(cmd, &live2, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
             ctx.device.cmd_clear_color_image(
                 cmd,
@@ -951,13 +994,22 @@ impl Renderer {
             p_bounce,
             tri_buf,
             live2,
-            bounce_frames: 0,
-            live_frames: 0,
+            lstate,
+            lmask,
+            lrest,
+            budget_buf,
+            live_snap: Vec::new(),
+            live_global: true,
+            live_sph: Vec::new(),
+            tier_frames: 0,
+            direct_left: 0,
+            bounce_left: 0,
+            live_budget: std::env::var("SRCRENDER_LIVE_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(1_000_000u32).max(1),
+            bounce_budget: std::env::var("SRCRENDER_BOUNCE_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(500_000u32).max(1),
             accel,
             luxel_buf,
             luxel_count,
             live,
-            live_dirty: true,
             p_water,
             p_reflect,
             water_h,
@@ -1052,6 +1104,12 @@ impl Renderer {
                 (29, vk::DescriptorType::SAMPLED_IMAGE, img(self.live.view, g)),
                 (31, vk::DescriptorType::STORAGE_IMAGE, img(self.live2.view, g)),
                 (32, vk::DescriptorType::SAMPLED_IMAGE, img(self.live2.view, g)),
+                (34, vk::DescriptorType::STORAGE_IMAGE, img(self.lstate.view, g)),
+                (35, vk::DescriptorType::SAMPLED_IMAGE, img(self.lstate.view, g)),
+                (36, vk::DescriptorType::STORAGE_IMAGE, img(self.lmask.view, g)),
+                (37, vk::DescriptorType::SAMPLED_IMAGE, img(self.lmask.view, g)),
+                (38, vk::DescriptorType::STORAGE_IMAGE, img(self.lrest.view, g)),
+                (39, vk::DescriptorType::SAMPLED_IMAGE, img(self.lrest.view, g)),
             ];
             let buf_infos = [
                 (0, vk::DescriptorType::UNIFORM_BUFFER, self.frame_buf.buf),
@@ -1059,6 +1117,7 @@ impl Renderer {
                 (2, vk::DescriptorType::STORAGE_BUFFER, self.mat_buf.buf),
                 (27, vk::DescriptorType::STORAGE_BUFFER, self.luxel_buf.buf),
                 (30, vk::DescriptorType::STORAGE_BUFFER, self.tri_buf.buf),
+                (33, vk::DescriptorType::STORAGE_BUFFER, self.budget_buf.buf),
             ];
             let bi: Vec<[vk::DescriptorBufferInfo; 1]> = buf_infos
                 .iter()
@@ -1272,9 +1331,6 @@ impl Renderer {
             }
         }
         self.sky_dirty = false;
-        if self.dirty.iter().any(|d| *d) {
-            self.live_dirty = true;
-        }
         for dflag in self.dirty.iter_mut() {
             *dflag = false;
         }
@@ -1471,44 +1527,85 @@ impl Renderer {
             }
 
             d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.qpool, 3);
-            if self.live_dirty {
-                self.live_frames = 0;
-                self.bounce_frames = 0;
-                self.live_dirty = false;
+            if self.luxel_count > 0 {
+                let keys: Vec<[f32; 18]> = self.lights.iter().map(live_key).collect();
+                if keys.len() != self.live_snap.len() {
+                    let n0 = self.live_snap.len();
+                    if keys.len() > n0 && keys[..n0] == self.live_snap[..] {
+                        for k in &keys[n0..] {
+                            if k[16] == 2.0 {
+                                self.live_global = true;
+                            } else {
+                                self.live_sph.push([k[0], k[1], k[2], k[15]]);
+                            }
+                        }
+                    } else {
+                        self.live_global = true;
+                    }
+                } else {
+                    for (a, b) in self.live_snap.iter().zip(keys.iter()) {
+                        if a != b {
+                            if a[16] == 2.0 || b[16] == 2.0 {
+                                self.live_global = true;
+                            }
+                            self.live_sph.push([a[0], a[1], a[2], a[15]]);
+                            self.live_sph.push([b[0], b[1], b[2], b[15]]);
+                        }
+                    }
+                }
+                self.live_snap = keys;
             }
-            if self.live_frames < 96 && self.luxel_count > 0 && p.mode >= 8 {
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_live);
+            if self.luxel_count > 0 && p.mode >= 8 {
+                let lc = self.luxel_count as u64;
+                let target = LIVE_TARGET;
+                if self.live_global || self.live_sph.len() > 6 {
+                    self.live_global = true;
+                    self.tier_frames = 0;
+                    self.direct_left = (target as u64 * lc.div_ceil(self.live_budget as u64)) as u32 + target + 2;
+                } else if !self.live_sph.is_empty() {
+                    self.direct_left = self.direct_left.max(2 * target + 2);
+                }
+                let period = self.luxel_count.div_ceil(self.bounce_budget).max(1);
+                if self.live_global || !self.live_sph.is_empty() {
+                    self.bounce_left = 48 * period;
+                }
                 let groups = self.luxel_count.div_ceil(64);
                 let gx = groups.min(65535);
                 let gy = groups.div_ceil(gx);
-                let pc = [self.luxel_count, gx * 64, self.live_frames, self.frame_index as u32];
-                d.cmd_push_constants(
-                    cmd,
-                    self.layout,
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    bytemuck::cast_slice(&pc),
-                );
-                d.cmd_dispatch(cmd, gx, gy, 1);
-                ctx.memory_barrier(cmd);
-                self.live_frames += 1;
-            }
-            if self.luxel_count > 0 && p.mode == 8 && self.bounce_frames < 256 {
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_bounce);
-                let groups = self.luxel_count.div_ceil(64);
-                let gx = groups.min(65535);
-                let gy = groups.div_ceil(gx);
-                let pc = [self.luxel_count, gx * 64, self.bounce_frames, self.frame_index as u32];
-                d.cmd_push_constants(
-                    cmd,
-                    self.layout,
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    bytemuck::cast_slice(&pc),
-                );
-                d.cmd_dispatch(cmd, gx, gy, 1);
-                ctx.memory_barrier(cmd);
-                self.bounce_frames += 1;
+                let mut pc = [0u32; 32];
+                pc[0] = self.luxel_count;
+                pc[1] = gx * 64;
+                pc[2] = self.frame_index as u32;
+                pc[3] = self.live_sph.len().min(6) as u32 | if self.live_global { 0x100 } else { 0 };
+                pc[4] = self.live_budget;
+                pc[5] = ((self.tier_frames as u64 * self.live_budget as u64) / lc).min(target as u64) as u32;
+                pc[6] = target;
+                pc[7] = period;
+                for (k, sp) in self.live_sph.iter().take(6).enumerate() {
+                    for c in 0..4 {
+                        pc[8 + k * 4 + c] = sp[c].to_bits();
+                    }
+                }
+                let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
+                if self.direct_left > 0 {
+                    d.cmd_fill_buffer(cmd, self.budget_buf.buf, 0, 16, 0);
+                    ctx.memory_barrier(cmd);
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_live);
+                    d.cmd_push_constants(cmd, self.layout, stages, 0, bytemuck::cast_slice(&pc));
+                    d.cmd_dispatch(cmd, gx, gy, 1);
+                    ctx.memory_barrier(cmd);
+                    self.direct_left -= 1;
+                    self.tier_frames = self.tier_frames.saturating_add(1);
+                }
+                self.live_global = false;
+                self.live_sph.clear();
+                if p.mode == 8 && self.bounce_left > 0 {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_bounce);
+                    d.cmd_push_constants(cmd, self.layout, stages, 0, bytemuck::cast_slice(&pc));
+                    d.cmd_dispatch(cmd, gx, gy, 1);
+                    ctx.memory_barrier(cmd);
+                    self.bounce_left -= 1;
+                }
             }
             if p.fog && p.fog_density > 0.0 {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_scatter);
@@ -1785,6 +1882,15 @@ impl Renderer {
         }
     }
 
+    pub fn live_progress(&self) -> Option<f32> {
+        if self.luxel_count == 0 {
+            return None;
+        }
+        let lc = self.luxel_count as u64;
+        let total = (LIVE_TARGET as u64 * lc.div_ceil(self.live_budget as u64)) as u32 + LIVE_TARGET + 2;
+        Some(1.0 - self.direct_left as f32 / total as f32)
+    }
+
     pub fn add_light(&mut self, l: crate::world::Light) -> Option<usize> {
         if (self.lights.len() + 1) * std::mem::size_of::<GpuLight>() > self.light_buf.size as usize {
             return None;
@@ -1880,7 +1986,10 @@ impl Renderer {
         self.accel.destroy(&ctx);
         ctx.destroy_image(self.live);
         ctx.destroy_image(self.live2);
-        for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf, self.tri_buf] {
+        ctx.destroy_image(self.lstate);
+        ctx.destroy_image(self.lmask);
+        ctx.destroy_image(self.lrest);
+        for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf, self.tri_buf, self.budget_buf] {
             ctx.destroy_buffer(b);
         }
         ctx

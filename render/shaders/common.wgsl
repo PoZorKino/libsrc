@@ -67,6 +67,29 @@ struct Light {
 @group(0) @binding(25) var refl_tex: texture_2d<f32>;
 @group(0) @binding(29) var live_in: texture_2d<f32>;
 @group(0) @binding(32) var bounce_in: texture_2d<f32>;
+@group(0) @binding(35) var lstate_in: texture_2d<u32>;
+@group(0) @binding(37) var lmask_in: texture_2d<f32>;
+@group(0) @binding(39) var lrest_in: texture_2d<f32>;
+
+fn slot_of(st: vec2u, j: u32) -> u32 {
+    let w = select(st.y, st.x, j < 2u);
+    return (w >> (16u * (j & 1u))) & 0xffffu;
+}
+
+fn unshadowed(l: Light, p: vec3f, n: vec3f) -> vec3f {
+    if (l.kind == KIND_SUN) {
+        return l.color * max(dot(n, -l.dir), 0.0);
+    }
+    let dv = l.pos - p;
+    if (dot(dv, dv) > l.range * l.range) {
+        return vec3f(0.0);
+    }
+    let lf = light_falloff(l, p);
+    if (lf.w <= 0.0) {
+        return vec3f(0.0);
+    }
+    return l.color * (lf.w * max(dot(n, lf.xyz), 0.0));
+}
 
 const PI: f32 = 3.14159265;
 const KIND_POINT: u32 = 0u;

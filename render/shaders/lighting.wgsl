@@ -159,42 +159,91 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 }
             }
             if (mode >= 8u) {
-                var live = baked;
-                if ((flags & 16u) == 0u && lmuv.x >= 0.0) {
-                    let lv = textureSampleLevel(live_in, samp_clamp, lmv.zw, 0.0);
-                    live = lv.rgb;
-                    if (mode == 10u) {
-                        live = vec3f(1.0 - lv.a, lv.a * 0.3, 0.0) + lv.rgb * 0.5;
-                    }
-                }
+                var rest = baked;
+                var slots = vec3f(0.0);
+                var dbg = vec3f(0.0);
                 var bounce = vec3f(0.0);
                 if ((flags & 16u) == 0u && lmuv.x >= 0.0) {
-                    let ts = 1.0 / vec2f(textureDimensions(bounce_in));
+                    let lsz = vec2f(textureDimensions(lrest_in));
+                    let lim = vec2i(lsz) - 1;
+                    let fp = lmv.zw * lsz - 0.5;
+                    let b0 = floor(fp);
+                    let fr = fp - b0;
+                    let st0 = textureLoad(lstate_in, clamp(vec2i(round(fp)), vec2i(0), lim), 0).xy;
+                    var mw = vec4f(0.0);
+                    var ww = vec4f(0.0);
+                    for (var k = 0; k < 4; k++) {
+                        let o = vec2i(k & 1, k >> 1u);
+                        let q = clamp(vec2i(b0) + o, vec2i(0), lim);
+                        if (textureLoad(lrest_in, q, 0).a < 0.5) {
+                            continue;
+                        }
+                        let w = select(1.0 - fr.x, fr.x, o.x == 1) * select(1.0 - fr.y, fr.y, o.y == 1) + 1e-4;
+                        let st = textureLoad(lstate_in, q, 0).xy;
+                        let m = textureLoad(lmask_in, q, 0);
+                        for (var j = 0u; j < 4u; j++) {
+                            let li = slot_of(st0, j);
+                            if (li == 0xffffu) {
+                                continue;
+                            }
+                            for (var t = 0u; t < 4u; t++) {
+                                if (slot_of(st, t) == li) {
+                                    mw[j] += m[t] * w;
+                                    ww[j] += w;
+                                }
+                            }
+                        }
+                    }
+                    let noise = ign(vec2f(id.xy));
+                    let ng = geo_normal(px, p, size, n);
+                    for (var j = 0u; j < 4u; j++) {
+                        let li = slot_of(st0, j);
+                        if (li >= frame.counts.x) {
+                            continue;
+                        }
+                        let l = lights[li];
+                        let live_sm = l.shadow >= 0 && (frame.counts.w & 2u) != 0u && !(l.kind == KIND_SUN && sun_cascade(p) < 0);
+                        if (ww[j] <= 0.0 && !live_sm) {
+                            continue;
+                        }
+                        var ms = mw[j] / max(ww[j], 1e-6);
+                        if (live_sm) {
+                            let lf = light_falloff(l, p);
+                            ms = shadow_soft(l, p, ng, noise) * smoothstep(0.0, 0.08, dot(ng, lf.xyz));
+                        }
+                        slots += unshadowed(l, p, n) * ms;
+                        if (j < 3u) {
+                            dbg[j] = ms;
+                        }
+                    }
+                    let ts = 1.0 / lsz;
+                    var rs = vec3f(0.0);
                     var bs = vec3f(0.0);
                     var bw = 0.0;
                     for (var by = -1; by <= 1; by++) {
                         for (var bx = -1; bx <= 1; bx++) {
                             let q = lmv.zw + vec2f(f32(bx), f32(by)) * ts * 0.75;
-                            let lv = textureSampleLevel(live_in, samp_clamp, q, 0.0);
+                            let lv = textureSampleLevel(lrest_in, samp_clamp, q, 0.0);
                             if (lv.a <= 0.5) {
                                 continue;
                             }
                             let w = select(0.6, 1.0, bx == 0 && by == 0);
+                            rs += lv.rgb * w;
                             bs += textureSampleLevel(bounce_in, samp_clamp, q, 0.0).rgb * w;
                             bw += w;
                         }
                     }
+                    rest = rs / max(bw, 1e-4);
                     bounce = bs / max(bw, 1e-4) * frame.params.y;
                 }
-                if ((flags & 16u) != 0u) {
-                    bounce = vec3f(0.0);
-                }
                 if (mode == 8u) {
-                    color = albedo * (live + bounce);
+                    color = albedo * (rest + slots + bounce);
+                } else if (mode == 10u) {
+                    color = dbg;
                 } else if (mode == 11u) {
                     color = bounce;
                 } else {
-                    color = live;
+                    color = rest + slots;
                 }
             } else if (mode == 0u) {
                 color = albedo * baked;
