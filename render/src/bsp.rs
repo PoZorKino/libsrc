@@ -119,8 +119,20 @@ pub struct Node {
     pub children: [i32; 2],
 }
 
+#[derive(Clone, Debug)]
+pub struct StaticProp {
+    pub model: String,
+    pub origin: [f32; 3],
+    pub angles: [f32; 3],
+    pub skin: i32,
+    pub lighting_origin: Option<[f32; 3]>,
+    pub scale: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Leaf {
+    pub mins: [i16; 3],
+    pub maxs: [i16; 3],
     pub contents: i32,
     pub cluster: i16,
     pub area: i16,
@@ -133,6 +145,9 @@ pub struct Bsp {
     pub nodes: Vec<Node>,
     pub leafs: Vec<Leaf>,
     pub leaffaces: Vec<u16>,
+    pub static_props: Vec<StaticProp>,
+    pub amb_index: Vec<(u16, u16)>,
+    pub amb_samples: Vec<u8>,
     pub entities: Vec<Entity>,
     pub planes: Vec<Plane>,
     pub vertices: Vec<[f32; 3]>,
@@ -333,6 +348,8 @@ impl Bsp {
         let nodes = chunks(l.get(5), 32, |c| Node { plane: rd_i32(c, 0), children: [rd_i32(c, 4), rd_i32(c, 8)] });
         let leaf_size = if l.version(10) == 0 { 56 } else { 32 };
         let leafs = chunks(l.get(10), leaf_size, |c| Leaf {
+            mins: [rd_i16(c, 8), rd_i16(c, 10), rd_i16(c, 12)],
+            maxs: [rd_i16(c, 14), rd_i16(c, 16), rd_i16(c, 18)],
             contents: rd_i32(c, 0),
             cluster: rd_i16(c, 4),
             area: rd_i16(c, 6) & 0x1ff,
@@ -340,11 +357,19 @@ impl Bsp {
             num_faces: rd_u16(c, 22),
         });
         let leaffaces = chunks(l.get(16), 2, |c| rd_u16(c, 0));
+        let static_props = parse_sprp(data, l.get(35));
+        let (ai, asamp) = if hdr { (51, 55) } else { (52, 56) };
+        let (ai, asamp) = if l.get(ai).is_empty() { (if hdr { 52 } else { 51 }, if hdr { 56 } else { 55 }) } else { (ai, asamp) };
+        let amb_index = chunks(l.get(ai), 4, |c| (rd_u16(c, 0), rd_u16(c, 2)));
+        let amb_samples = l.get(asamp).to_vec();
         Ok(Bsp {
             version,
             nodes,
             leafs,
             leaffaces,
+            static_props,
+            amb_index,
+            amb_samples,
             entities,
             planes,
             vertices,
@@ -494,4 +519,140 @@ impl Bsp {
         }
         out
     }
+}
+
+fn parse_sprp(file: &[u8], gl: &[u8]) -> Vec<StaticProp> {
+    let mut out = Vec::new();
+    if gl.len() < 4 {
+        return out;
+    }
+    let n = rd_i32(gl, 0) as usize;
+    for i in 0..n {
+        let o = 4 + i * 16;
+        if o + 16 > gl.len() {
+            break;
+        }
+        let id = rd_i32(gl, o);
+        let flags = rd_u16(gl, o + 4);
+        let version = rd_u16(gl, o + 6) as i32;
+        let ofs = rd_i32(gl, o + 8) as usize;
+        let len = rd_i32(gl, o + 12) as usize;
+        if id != 0x73707270 || flags & 1 != 0 || ofs + len > file.len() {
+            continue;
+        }
+        let b = &file[ofs..ofs + len];
+        let mut p = 0usize;
+        let rdi = |p: &mut usize| -> Option<i32> {
+            if *p + 4 > b.len() {
+                return None;
+            }
+            let v = rd_i32(b, *p);
+            *p += 4;
+            Some(v)
+        };
+        let Some(nd) = rdi(&mut p) else { break };
+        let mut names = Vec::new();
+        for _ in 0..nd.max(0) {
+            if p + 128 > b.len() {
+                break;
+            }
+            let raw = &b[p..p + 128];
+            let e = raw.iter().position(|&c| c == 0).unwrap_or(128);
+            names.push(String::from_utf8_lossy(&raw[..e]).into_owned());
+            p += 128;
+        }
+        let Some(nl) = rdi(&mut p) else { break };
+        p += nl.max(0) as usize * 2;
+        let Some(np) = rdi(&mut p) else { break };
+        if np <= 0 {
+            break;
+        }
+        let stride = (b.len() - p) / np as usize;
+        if stride < 56 {
+            break;
+        }
+        for k in 0..np as usize {
+            let q = p + k * stride;
+            if q + stride > b.len() {
+                break;
+            }
+            let c = &b[q..q + stride];
+            let ty = rd_u16(c, 24) as usize;
+            let skin = rd_i32(c, 32);
+            let pflags = c[31];
+            let lighting_origin = if stride >= 56 && pflags & 2 != 0 { Some(rd_vec3(c, 44)) } else { None };
+            let scale = if version >= 11 && stride >= 80 { rd_f32(c, 76) } else { 1.0 };
+            out.push(StaticProp {
+                model: names.get(ty).cloned().unwrap_or_default(),
+                origin: rd_vec3(c, 0),
+                angles: rd_vec3(c, 12),
+                skin,
+                lighting_origin,
+                scale: if scale > 0.0 { scale } else { 1.0 },
+            });
+        }
+    }
+    out
+}
+
+impl Bsp {
+    pub fn skybox_area(&self) -> i16 {
+        let Some(cam) = self.entities.iter().find(|e| e.get("classname").map(|c| c == "sky_camera").unwrap_or(false)) else {
+            return -1;
+        };
+        let Some(o) = cam.get("origin").and_then(|s| parse_vec3(s)) else { return -1 };
+        self.leaf_at(o).map(|l| self.leafs[l].area).unwrap_or(-1)
+    }
+
+    pub fn ambient_at(&self, p: [f32; 3]) -> Option<[[f32; 3]; 6]> {
+        let li = self.leaf_at(p)?;
+        let &(count, first) = self.amb_index.get(li)?;
+        if count == 0 {
+            return None;
+        }
+        let leaf = &self.leafs[li];
+        let mut best = None;
+        let mut bd = f32::MAX;
+        for s in 0..count as usize {
+            let o = (first as usize + s) * 28;
+            if o + 28 > self.amb_samples.len() {
+                break;
+            }
+            let b = &self.amb_samples[o..o + 28];
+            let mut sp = [0f32; 3];
+            for k in 0..3 {
+                let t = b[24 + k] as f32 / 255.0;
+                sp[k] = leaf.mins[k] as f32 + t * (leaf.maxs[k] as f32 - leaf.mins[k] as f32);
+            }
+            let d = (0..3).map(|k| (sp[k] - p[k]) * (sp[k] - p[k])).sum::<f32>();
+            if d < bd {
+                bd = d;
+                best = Some(o);
+            }
+        }
+        let o = best?;
+        let mut cube = [[0f32; 3]; 6];
+        for f in 0..6 {
+            let c = &self.amb_samples[o + f * 4..o + f * 4 + 4];
+            let sc = 2f32.powi(c[3] as i8 as i32);
+            cube[f] = [c[0] as f32 * sc, c[1] as f32 * sc, c[2] as f32 * sc];
+        }
+        Some(cube)
+    }
+}
+
+pub fn eval_cube(cube: &[[f32; 3]; 6], n: [f32; 3]) -> [f32; 3] {
+    let mut out = [0f32; 3];
+    let w = [n[0] * n[0], n[1] * n[1], n[2] * n[2]];
+    let face = [
+        if n[0] >= 0.0 { 0 } else { 1 },
+        if n[1] >= 0.0 { 2 } else { 3 },
+        if n[2] >= 0.0 { 4 } else { 5 },
+    ];
+    for a in 0..3 {
+        for k in 0..3 {
+            out[k] += w[a] * cube[face[a]][k];
+        }
+    }
+    out
 }

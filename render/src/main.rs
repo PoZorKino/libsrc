@@ -1,5 +1,6 @@
 mod bsp;
 mod fs;
+mod mdl;
 mod renderer;
 mod vkctx;
 mod vmt;

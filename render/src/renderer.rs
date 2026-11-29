@@ -18,7 +18,7 @@ const VOL_DIMS: [u32; 3] = [240, 136, 160];
 
 const COLOR_FMT_ALBEDO: vk::Format = vk::Format::R8G8B8A8_SRGB;
 const COLOR_FMT_NORMAL: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
-const COLOR_FMT_LMUV: vk::Format = vk::Format::R32G32_SFLOAT;
+const COLOR_FMT_LMUV: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
 const DEPTH_FMT: vk::Format = vk::Format::D32_SFLOAT;
 const HDR_FMT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 

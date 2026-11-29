@@ -57,6 +57,6 @@ fn fs(i: VOut) -> GOut {
     var o: GOut;
     o.albedo = vec4f(c.rgb, 1.0);
     o.normal = vec4f(normalize(i.normal), f32(gpc.flags));
-    o.lmuv = vec4f(i.lmuv, 0.0, 0.0);
+    o.lmuv = vec4f(i.lmuv, i.alpha, 0.0);
     return o;
 }

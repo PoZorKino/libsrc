@@ -1,5 +1,6 @@
 use crate::bsp::*;
 use crate::fs::GameFs;
+use crate::mdl;
 use crate::vmt;
 use crate::vtf::{self, Tex, TexFormat};
 use bytemuck::{Pod, Zeroable};
@@ -20,6 +21,7 @@ pub const MAT_ALPHATEST: u32 = 1;
 pub const MAT_UNLIT: u32 = 2;
 pub const MAT_TRANSLUCENT: u32 = 4;
 pub const MAT_SKYBOX: u32 = 8;
+pub const MAT_VERTEXLIT: u32 = 16;
 
 pub struct Draw {
     pub first: u32,
@@ -395,6 +397,106 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         }
     }
 
+    let brush_vert_end = vertices.len();
+    let sky_area = bsp.skybox_area();
+    let mut props: Vec<(String, [f32; 3], [f32; 3], i32, Option<[f32; 3]>, f32)> = bsp
+        .static_props
+        .iter()
+        .map(|p| (p.model.clone(), p.origin, p.angles, p.skin, p.lighting_origin, p.scale))
+        .collect();
+    for e in &bsp.entities {
+        let cls = e.get("classname").map(|s| s.as_str()).unwrap_or("");
+        if !cls.starts_with("prop_") {
+            continue;
+        }
+        let Some(m) = e.get("model") else { continue };
+        if !m.to_lowercase().ends_with(".mdl") {
+            continue;
+        }
+        let o = e.get("origin").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]);
+        let a = e.get("angles").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]);
+        let skin = e.get("skin").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        props.push((m.clone(), o, a, skin, None, 1.0));
+    }
+    let mut model_cache: HashMap<String, Option<std::rc::Rc<mdl::Model>>> = HashMap::new();
+    let mut prop_ok = 0;
+    let mut prop_missing: Vec<String> = Vec::new();
+    for (name, origin, angles, skin, light_o, scale) in &props {
+        let key = name.to_lowercase().replace('\\', "/");
+        let model = model_cache
+            .entry(key.clone())
+            .or_insert_with(|| mdl::load(fs, &key).map(std::rc::Rc::new))
+            .clone();
+        let Some(model) = model else {
+            prop_missing.push(key);
+            continue;
+        };
+        prop_ok += 1;
+        let rot = mdl::angle_matrix(*angles);
+        let org = Vec3::from(*origin);
+        let in_sky = sky_area > 0 && bsp.leaf_at(*origin).map(|l| bsp.leafs[l].area == sky_area).unwrap_or(false);
+        let lo: [f32; 3] = match light_o {
+            Some(l) => *l,
+            None => (org + rot * (model.illum * *scale)).into(),
+        };
+        let cube = [
+            lo,
+            [lo[0], lo[1], lo[2] - 12.0],
+            [lo[0], lo[1], lo[2] + 12.0],
+            [origin[0], origin[1], origin[2] + 4.0],
+            [lo[0], lo[1], lo[2] - 32.0],
+            [lo[0] + 16.0, lo[1], lo[2]],
+            [lo[0] - 16.0, lo[1], lo[2]],
+            [lo[0], lo[1] + 16.0, lo[2]],
+            [lo[0], lo[1] - 16.0, lo[2]],
+        ]
+        .iter()
+        .find_map(|q| bsp.ambient_at(*q))
+        .unwrap_or([[0.25; 3]; 6]);
+        if std::env::var("SRCRENDER_PROPDBG").is_ok() && prop_ok < 6 {
+            eprintln!("prop {} at {:?} leaf {:?} amb {:?}", key, lo, bsp.leaf_at(lo).map(|l| (l, bsp.amb_index.get(l).copied(), bsp.leafs[l].contents)), cube[4]);
+        }
+        let base = vertices.len() as u32;
+        for v in &model.verts {
+            let p = org + rot * (v.pos * *scale);
+            let n = (rot * v.normal).normalize_or(Vec3::Z);
+            let c = eval_cube(&cube, n.into());
+            vertices.push(Vertex { pos: p.into(), normal: n.into(), uv: v.uv, lmuv: [c[0], c[1]], alpha: c[2] });
+        }
+        let fam = model.skins.get((*skin).max(0) as usize).or_else(|| model.skins.first());
+        for mesh in &model.meshes {
+            let ti = fam.and_then(|f| f.get(mesh.skinref).copied()).unwrap_or(mesh.skinref);
+            let tname = model.textures.get(ti).cloned().unwrap_or_default().to_lowercase().replace('\\', "/");
+            let mut found = None;
+            let mut cds: Vec<String> = model.cdpaths.iter().map(|c| c.to_lowercase().replace('\\', "/")).collect();
+            cds.push(String::new());
+            for cd in &cds {
+                let full = format!("{}{}", cd, tname).trim_start_matches('/').to_string();
+                if let Some(k) = mat_cache.get(&full) {
+                    found = Some(*k);
+                    break;
+                }
+                if let Some(k) = resolve_mat(fs, &mut tc, &full) {
+                    mat_cache.insert(full, k);
+                    found = Some(k);
+                    break;
+                }
+            }
+            let (t1, t2, mut flags) = found.unwrap_or((0, u32::MAX, 0));
+            if flags & MAT_UNLIT == 0 {
+                flags |= MAT_VERTEXLIT;
+            }
+            if in_sky {
+                flags |= MAT_SKYBOX;
+            }
+            let idx = batches.entry((t1, u32::MAX.min(t2), flags)).or_default();
+            idx.extend(mesh.indices.iter().map(|i| base + i));
+        }
+    }
+    prop_missing.sort();
+    prop_missing.dedup();
+    eprintln!("props: {} placed, {} models, {} missing {:?}", prop_ok, model_cache.len(), prop_missing.len(), &prop_missing[..prop_missing.len().min(6)]);
+
     let lm_w = packer.width;
     let lm_h = (packer.y + packer.row_h).max(1).next_power_of_two();
     let fill = |src: &Bsp, out: &mut Vec<f32>, sub: Option<&Bsp>| {
@@ -438,7 +540,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
         Some(v)
     });
 
-    for v in vertices.iter_mut() {
+    for v in vertices[..brush_vert_end].iter_mut() {
         if v.lmuv[0] >= 0.0 {
             v.lmuv[0] /= lm_w as f32;
             v.lmuv[1] /= lm_h as f32;
@@ -649,4 +751,25 @@ fn load_mat(fs: &GameFs, name: &str) -> Option<vmt::Material> {
         s = parts[3].to_string();
     }
     vmt::load(fs, &s)
+}
+
+fn resolve_mat(fs: &GameFs, tc: &mut TexCache, lname: &str) -> Option<(u32, u32, u32)> {
+    let m = load_mat(fs, lname)?;
+    if m.shader.contains("water") {
+        return Some((1, u32::MAX, MAT_UNLIT));
+    }
+    let t1 = m.basetexture.as_deref().map(|b| tc.get(b)).unwrap_or(0);
+    let t2 = m.basetexture2.as_deref().map(|b| tc.get(b)).unwrap_or(u32::MAX);
+    let mut flags = 0;
+    if m.alphatest {
+        flags |= MAT_ALPHATEST;
+    }
+    if m.translucent {
+        flags |= MAT_TRANSLUCENT | MAT_ALPHATEST;
+    }
+    if m.unlit {
+        flags |= MAT_UNLIT;
+    }
+    let t2 = if m.shader.contains("worldvertextransition") { t2 } else { u32::MAX };
+    Some((t1, t2, flags))
 }

@@ -119,15 +119,23 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
         if (dot(n, -ray) < 0.0) {
             n = -n;
         }
-        let lmuv = textureLoad(gb_lmuv, px, 0).xy;
+        let lmv = textureLoad(gb_lmuv, px, 0);
+        let lmuv = lmv.xy;
         if ((flags & 2u) != 0u) {
             color = albedo;
         } else if ((flags & 8u) != 0u) {
-            color = albedo * textureSampleLevel(lm_full, samp_clamp, lmuv, 0.0).rgb;
+            if ((flags & 16u) != 0u) {
+                color = albedo * lmv.xyz;
+            } else {
+                color = albedo * textureSampleLevel(lm_full, samp_clamp, lmuv, 0.0).rgb;
+            }
         } else {
             var baked = vec3f(0.0);
             var indirect = vec3f(0.0);
-            if (lmuv.x >= 0.0) {
+            if ((flags & 16u) != 0u) {
+                baked = lmv.xyz;
+                indirect = baked * frame.params.y;
+            } else if (lmuv.x >= 0.0) {
                 baked = textureSampleLevel(lm_full, samp_clamp, lmuv, 0.0).rgb;
                 if ((frame.counts.w & 4u) != 0u) {
                     indirect = textureSampleLevel(lm_indirect, samp_clamp, lmuv, 0.0).rgb;
