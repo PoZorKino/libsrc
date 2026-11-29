@@ -47,6 +47,7 @@ struct FrameUbo {
     sp2: Vec4,
     sp3: Vec4,
     sp4: Vec4,
+    extra: [u32; 4],
 }
 
 #[repr(C)]
@@ -144,6 +145,7 @@ struct Targets {
     lmuv: Image,
     depth: Image,
     hdr: Image,
+    scatter: Image,
 }
 
 pub struct Renderer {
@@ -158,6 +160,7 @@ pub struct Renderer {
     p_inject: vk::Pipeline,
     p_integrate: vk::Pipeline,
     p_lighting: vk::Pipeline,
+    p_scatter: vk::Pipeline,
     p_tonemap: vk::Pipeline,
     vbuf: Buffer,
     ibuf: Buffer,
@@ -328,9 +331,11 @@ fn make_targets(ctx: &Ctx, w: u32, h: u32) -> Result<Targets> {
         lmuv: ctx.image(&ImageDesc::d2(COLOR_FMT_LMUV, w, h, U::COLOR_ATTACHMENT | U::SAMPLED), "lmuv")?,
         depth: ctx.image(&ImageDesc::d2(DEPTH_FMT, w, h, U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED), "depth")?,
         hdr: ctx.image(&ImageDesc::d2(HDR_FMT, w, h, U::STORAGE | U::SAMPLED), "hdr")?,
+        scatter: ctx.image(&ImageDesc::d2(HDR_FMT, (w / 2).max(1), (h / 2).max(1), U::STORAGE | U::SAMPLED), "scatter")?,
     };
     ctx.one_time(|cmd| {
         ctx.img_barrier(cmd, &t.hdr, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+        ctx.img_barrier(cmd, &t.scatter, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
         for i in [&t.albedo, &t.normal, &t.lmuv, &t.depth] {
             ctx.img_barrier(cmd, i, vk::ImageLayout::UNDEFINED, vk::ImageLayout::READ_ONLY_OPTIMAL);
         }
@@ -581,6 +586,8 @@ impl Renderer {
             T::STORAGE_IMAGE,
             T::SAMPLED_IMAGE,
             T::SAMPLER,
+            T::STORAGE_IMAGE,
+            T::SAMPLED_IMAGE,
         ];
         let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let (set_layouts, layout, pool, sets0, set1) = unsafe {
@@ -704,6 +711,7 @@ impl Renderer {
         let p_inject = compute_pipeline(&ctx, layout, m_v, c"inject")?;
         let p_integrate = compute_pipeline(&ctx, layout, m_v, c"integrate")?;
         let p_lighting = compute_pipeline(&ctx, layout, m_l, c"main")?;
+        let p_scatter = compute_pipeline(&ctx, layout, m_l, c"scatter")?;
         unsafe {
             for m in [m_g, m_s, m_v, m_l, m_t] {
                 ctx.device.destroy_shader_module(m, None);
@@ -741,6 +749,7 @@ impl Renderer {
             p_inject,
             p_integrate,
             p_lighting,
+            p_scatter,
             p_tonemap,
             vbuf,
             ibuf,
@@ -817,6 +826,8 @@ impl Renderer {
                 (19, vk::DescriptorType::STORAGE_IMAGE, img(t.hdr.view, g)),
                 (20, vk::DescriptorType::SAMPLED_IMAGE, img(t.hdr.view, g)),
                 (21, vk::DescriptorType::SAMPLER, smp(self.samplers[3])),
+                (22, vk::DescriptorType::STORAGE_IMAGE, img(t.scatter.view, g)),
+                (23, vk::DescriptorType::SAMPLED_IMAGE, img(t.scatter.view, g)),
             ];
             let buf_infos = [
                 (0, vk::DescriptorType::UNIFORM_BUFFER, self.frame_buf.buf),
@@ -858,7 +869,7 @@ impl Renderer {
         unsafe { self.ctx.device.device_wait_idle()? };
         let nt = make_targets(&self.ctx, w, h)?;
         let old = std::mem::replace(&mut self.targets, nt);
-        for i in [old.albedo, old.normal, old.lmuv, old.depth, old.hdr] {
+        for i in [old.albedo, old.normal, old.lmuv, old.depth, old.hdr, old.scatter] {
             self.ctx.destroy_image(i);
         }
         self.write_sets();
@@ -1085,6 +1096,7 @@ impl Renderer {
             sp2: self.skypaint.map(|s| s.dusk.extend(s.starscale)).unwrap_or(Vec4::ZERO),
             sp3: self.skypaint.map(|s| s.sunnormal.extend(s.sunsize)).unwrap_or(Vec4::ZERO),
             sp4: self.skypaint.map(|s| s.suncolor.extend(s.starfade)).unwrap_or(Vec4::ZERO),
+            extra: [self.lights.iter().position(|l| l.kind == LightKind::Sun).map(|i| i as u32).unwrap_or(u32::MAX), 0, 0, 0],
         };
         self.frame_buf.write(0, &[ubo]);
         self.prev_view_proj = vp;
@@ -1209,6 +1221,11 @@ impl Renderer {
                 ctx.memory_barrier(cmd);
             }
 
+            if p.fog && p.fog_density > 0.0 {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_scatter);
+                d.cmd_dispatch(cmd, (w / 2).max(1).div_ceil(16), (h / 2).max(1).div_ceil(16), 1);
+                ctx.memory_barrier(cmd);
+            }
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_lighting);
             d.cmd_dispatch(cmd, w.div_ceil(16), h.div_ceil(16), 1);
             ctx.memory_barrier(cmd);
@@ -1365,7 +1382,7 @@ impl Renderer {
         unsafe {
             let d = &ctx.device;
             let _ = d.device_wait_idle();
-            for p in [self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_tonemap] {
+            for p in [self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_tonemap] {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
@@ -1387,7 +1404,7 @@ impl Renderer {
         for img in self
             .textures
             .into_iter()
-            .chain([self.lm_full, self.lm_ind, self.shadow2d, self.cube, v0, v1, self.integrated, t.albedo, t.normal, t.lmuv, t.depth, t.hdr])
+            .chain([self.lm_full, self.lm_ind, self.shadow2d, self.cube, v0, v1, self.integrated, t.albedo, t.normal, t.lmuv, t.depth, t.hdr, t.scatter])
         {
             ctx.destroy_image(img);
         }

@@ -189,14 +189,64 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
         let fv = textureSampleLevel(vol_integrated, samp_clamp, vec3f(uv, clamp(w, 0.0, 1.0)), 0.0);
         color = color * fv.a + fv.rgb;
         if (frame.params.z > 0.0) {
-            let sn = ign(vec2f(id.xy) + vec2f(17.0, 59.0));
-            for (var j = 0u; j < tn; j++) {
-                let l = lights[tile_lights[j]];
-                if (l.kind != KIND_SUN) {
-                    color += scatter_light(l, frame.cam_pos.xyz, ray, tmax, sn);
-                }
-            }
+            color += textureSampleLevel(scatter_in, samp_clamp, uv, 0.0).rgb;
         }
     }
     textureStore(hdr_out, px, vec4f(color, 1.0));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn scatter(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u) {
+    let hs = textureDimensions(scatter_out);
+    let size = vec2u(frame.screen.xy);
+    if (li == 0u) {
+        atomicStore(&tile_max, 0u);
+        atomicStore(&tile_count, 0u);
+    }
+    workgroupBarrier();
+    let inside = id.x < hs.x && id.y < hs.y;
+    let fp = vec2i(min(id.xy * 2u + 1u, size - 1u));
+    let d = textureLoad(gb_depth, fp, 0);
+    var lin = 1e9;
+    if (d > 0.0) {
+        lin = frame.shadow_params.w / d;
+    }
+    atomicMax(&tile_max, bitcast<u32>(min(lin, 1e8)));
+    workgroupBarrier();
+    let zmax = bitcast<f32>(atomicLoad(&tile_max));
+    let t0 = vec2f(wg.xy * 32u) * frame.screen.zw * 2.0 - 1.0;
+    let t1 = vec2f(wg.xy * 32u + 32u) * frame.screen.zw * 2.0 - 1.0;
+    let nl = frame.counts.x;
+    for (var i = li; i < nl; i += 256u) {
+        let l = lights[i];
+        if (l.kind != KIND_SUN && l.shadow >= 0 && light_in_tile(l, t0, t1, zmax)) {
+            let k = atomicAdd(&tile_count, 1u);
+            if (k < 512u) {
+                tile_lights[k] = i;
+            }
+        }
+    }
+    workgroupBarrier();
+    let tn = min(atomicLoad(&tile_count), 512u);
+    if (!inside) {
+        return;
+    }
+    let uv = (vec2f(fp) + 0.5) * frame.screen.zw;
+    let ndc = uv * 2.0 - 1.0;
+    let pn0 = frame.inv_view_proj * vec4f(ndc, 1.0, 1.0);
+    let ray = normalize(pn0.xyz / pn0.w - frame.cam_pos.xyz);
+    var tmax = 4000.0;
+    if (d > 0.0) {
+        let flags = u32(textureLoad(gb_normal, fp, 0).w + 0.5);
+        if ((flags & 8u) == 0u) {
+            let wp = frame.inv_view_proj * vec4f(ndc, d, 1.0);
+            tmax = length(wp.xyz / wp.w - frame.cam_pos.xyz);
+        }
+    }
+    let sn = ign(vec2f(id.xy) + vec2f(17.0, 59.0));
+    var sum = vec3f(0.0);
+    for (var j = 0u; j < tn; j++) {
+        sum += scatter_light(lights[tile_lights[j]], frame.cam_pos.xyz, ray, tmax, sn);
+    }
+    textureStore(scatter_out, vec2i(id.xy), vec4f(sum, 1.0));
 }

@@ -16,20 +16,10 @@ fn inject(@builtin(global_invocation_id) id: vec3u) {
     let v = -ray;
     let density = frame.params.z * exp(-max(p.z - frame.fog_height.x, 0.0) * frame.fog_height.y);
     var scat = frame.fog_height.z * frame.sky_ambient.rgb / (4.0 * PI);
-    let n = frame.counts.x;
-    for (var i = 0u; i < n; i++) {
-        let l = lights[i];
-        if (l.kind != KIND_SUN) {
-            continue;
-        }
+    if (frame.extra.x != 0xffffffffu) {
+        let l = lights[frame.extra.x];
         let lf = light_falloff(l, p);
-        if (lf.w <= 0.0) {
-            continue;
-        }
         let vis = shadow_hard(l, p);
-        if (vis <= 0.0) {
-            continue;
-        }
         scat += l.color * lf.w * vis * hg(dot(-lf.xyz, v), frame.params.w);
     }
     var cur = vec4f(scat * density, density);
