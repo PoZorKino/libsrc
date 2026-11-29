@@ -8,7 +8,6 @@ struct GPC {
 
 var<push_constant> gpc: GPC;
 
-@group(1) @binding(0) var mat_tex: binding_array<texture_2d<f32>>;
 
 struct VIn {
     @location(0) pos: vec3f,
@@ -51,7 +50,9 @@ fn fs(i: VOut) -> GOut {
         c2 = textureSample(mat_tex[gpc.tex2], samp_wrap, i.uv);
     }
     let c = mix(c1, c2, i.alpha);
-    if ((gpc.flags & 1u) != 0u && c.a < 0.5) {
+    let ab = textureSampleBias(mat_tex[gpc.tex], samp_wrap, i.uv, -2.0).a;
+    let a = (ab - 0.5) / max(fwidth(ab), 1e-4) + 0.5;
+    if ((gpc.flags & 1u) != 0u && a < 0.5) {
         discard;
     }
     var o: GOut;

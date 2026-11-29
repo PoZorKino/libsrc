@@ -80,6 +80,9 @@ pub struct Material {
     pub nocull: bool,
     pub unlit: bool,
     pub selfillum: bool,
+    pub normalmap: Option<String>,
+    pub fogcolor: Option<[f32; 3]>,
+    pub fogend: Option<f32>,
 }
 
 fn get<'a>(b: &'a [(String, Kv)], k: &str) -> Option<&'a str> {
@@ -137,5 +140,15 @@ pub fn load(fs: &GameFs, name: &str) -> Option<Material> {
         translucent: flag(&b, "$translucent"),
         nocull: flag(&b, "$nocull"),
         selfillum: flag(&b, "$selfillum"),
+        normalmap: get(&b, "$normalmap").or_else(|| get(&b, "$bumpmap")).map(|s| s.to_string()),
+        fogcolor: get(&b, "$fogcolor").and_then(|s| {
+            let v: Vec<f32> = s.trim_matches(|c| c == '{' || c == '}' || c == '[' || c == ']' || c == ' ').split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            if v.len() < 3 {
+                return None;
+            }
+            let sc = if v.iter().any(|x| *x > 1.0) { 1.0 / 255.0 } else { 1.0 };
+            Some([(v[0] * sc).powf(2.2), (v[1] * sc).powf(2.2), (v[2] * sc).powf(2.2)])
+        }),
+        fogend: get(&b, "$fogend").and_then(|s| s.trim().parse().ok()),
     })
 }
