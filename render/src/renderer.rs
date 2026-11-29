@@ -1196,7 +1196,7 @@ impl Renderer {
             cascade_splits: Vec4::from(splits),
             fog_color: Vec4::new(0.02, 0.025, 0.03, p.ambient),
             shadow_params: Vec4::new(p.light_size, p.sun_angle, 1.0, NEAR),
-            sky_ambient: (self.sky_ambient + Vec3::splat(0.02)).extend(p.sky),
+            sky_ambient: self.sky_ambient.extend(p.sky),
             fog_height: Vec4::new(self.scene_center.z - self.scene_radius, 0.0, p.fog_ambient, self.sky_mats.len() as f32),
             sky_tex0: match self.sky_faces {
                 Some(f) => [f[0], f[1], f[2], f[3]],
