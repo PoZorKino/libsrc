@@ -99,7 +99,9 @@ fn light_falloff(l: Light, p: vec3f) -> vec4f {
     if (dist > l.range) {
         return vec4f(ld, 0.0);
     }
-    var f = 1.0 / max(l.atten.x + l.atten.y * dist + l.atten.z * dist * dist, 1e-4);
+    let rs = max(frame.shadow_params.x * 2.0, 12.0);
+    let d2 = dist * dist + rs * rs;
+    var f = 1.0 / max(l.atten.x + l.atten.y * sqrt(d2) + l.atten.z * d2, 1e-4);
     let r = dist / l.range;
     let w = saturate(1.0 - r * r * r * r);
     f *= w * w;
@@ -372,7 +374,7 @@ fn scatter_light(l: Light, o: vec3f, rd: vec3f, tmax: f32, noise: f32) -> vec3f 
         return vec3f(0.0);
     }
     let delta = dot(l.pos - o, rd);
-    let dd = max(length(o + rd * delta - l.pos), 8.0);
+    let dd = max(length(o + rd * delta - l.pos), max(frame.shadow_params.x * 2.0, 12.0));
     let ta = atan2(t0 - delta, dd);
     let tb = atan2(t1 - delta, dd);
     let g = frame.params.w;
