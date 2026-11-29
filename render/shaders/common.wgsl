@@ -431,9 +431,9 @@ fn scatter_light(l: Light, o: vec3f, rd: vec3f, tmax: f32, noise: f32) -> vec3f 
     if (est < 0.0004) {
         return vec3f(0.0);
     }
-    var steps = 8u;
+    var steps = 16u;
     if (est > 0.05) {
-        steps = 24u;
+        steps = 32u;
     }
     var acc = 0.0;
     for (var k = 0u; k < steps; k++) {

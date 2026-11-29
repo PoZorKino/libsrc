@@ -369,7 +369,15 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
         let fv = textureSampleLevel(vol_integrated, samp_clamp, vec3f(uv, clamp(w, 0.0, 1.0)), 0.0);
         color = color * fv.a + fv.rgb;
         if (frame.params.z > 0.0) {
-            color += textureSampleLevel(scatter_in, samp_clamp, uv, 0.0).rgb;
+            let sts = 1.0 / vec2f(textureDimensions(scatter_in));
+            var sc = vec3f(0.0);
+            for (var sy = -1; sy <= 1; sy++) {
+                for (var sx = -1; sx <= 1; sx++) {
+                    let sw = f32((2 - abs(sx)) * (2 - abs(sy)));
+                    sc += textureSampleLevel(scatter_in, samp_clamp, uv + vec2f(f32(sx), f32(sy)) * sts, 0.0).rgb * sw;
+                }
+            }
+            color += sc / 16.0;
         }
     }
     textureStore(hdr_out, px, vec4f(color, 1.0));
