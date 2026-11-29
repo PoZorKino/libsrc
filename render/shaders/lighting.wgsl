@@ -132,15 +132,16 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
         } else {
             var baked = vec3f(0.0);
             var indirect = vec3f(0.0);
+            var estimate = false;
             if ((flags & 16u) != 0u) {
                 baked = lmv.xyz;
-                indirect = baked * frame.params.y;
+                estimate = true;
             } else if (lmuv.x >= 0.0) {
                 baked = textureSampleLevel(lm_full, samp_clamp, lmuv, 0.0).rgb;
                 if ((frame.counts.w & 4u) != 0u) {
                     indirect = textureSampleLevel(lm_indirect, samp_clamp, lmuv, 0.0).rgb;
                 } else {
-                    indirect = baked * frame.params.y;
+                    estimate = true;
                 }
             }
             var direct = vec3f(0.0);
@@ -160,6 +161,9 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                     direct += l.color * (lf.w * ndl * sh);
                 }
                 direct += frame.sky_ambient.rgb * sky_visibility(p, n, noise);
+                if (estimate) {
+                    indirect = max(baked - direct, vec3f(0.0)) * frame.params.y;
+                }
             }
             if (mode == 0u) {
                 color = albedo * baked;

@@ -114,7 +114,7 @@ impl Default for Params {
         Params {
             mode: 2,
             exposure: 1.0,
-            indirect_scale: 0.3,
+            indirect_scale: 1.0,
             fog: false,
             fog_density: 0.0006,
             fog_g: 0.55,

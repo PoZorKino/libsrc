@@ -182,7 +182,7 @@ impl App {
                     ui.checkbox(&mut self.params.shadows, "dynamic shadows  [T]");
                     ui.add(egui::Slider::new(&mut self.params.light_size, 0.5..=64.0).logarithmic(true).text("lamp size"));
                     ui.add(egui::Slider::new(&mut self.params.sun_angle, 0.001..=0.2).logarithmic(true).text("sun softness"));
-                    ui.add(egui::Slider::new(&mut self.params.indirect_scale, 0.0..=2.0).text("bounce guess"));
+                    ui.add(egui::Slider::new(&mut self.params.indirect_scale, 0.0..=2.0).text("bounce estimate"));
                     ui.add(egui::Slider::new(&mut self.params.sky, 0.0..=3.0).text("sky brightness"));
                 });
                 egui::CollapsingHeader::new("fog").default_open(false).show(ui, |ui| {
