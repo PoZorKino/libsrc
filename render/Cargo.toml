@@ -13,6 +13,7 @@ gpu-allocator = { version = "0.27", default-features = false, features = ["vulka
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.17"
 anyhow = "1"
+lzma-rs = "0.3"
 
 [build-dependencies]
 naga = { version = "25", features = ["wgsl-in", "spv-out"] }

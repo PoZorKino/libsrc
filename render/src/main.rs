@@ -1,5 +1,6 @@
 mod bsp;
 mod fs;
+mod gma;
 mod mdl;
 mod renderer;
 mod vkctx;
@@ -39,6 +40,8 @@ struct Args {
     dim: f32,
     sweep: Option<[f32; 7]>,
     info: bool,
+    no_games: bool,
+    list_maps: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -57,6 +60,8 @@ fn parse_args() -> Result<Args> {
         dim: 1.0,
         sweep: None,
         info: false,
+        no_games: false,
+        list_maps: false,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -84,7 +89,10 @@ fn parse_args() -> Result<Args> {
             }
             "--mode" => a.params.mode = next(&mut i)?.parse()?,
             "--exposure" => a.params.exposure = next(&mut i)?.parse()?,
-            "--fog" => a.params.fog_density = next(&mut i)?.parse()?,
+            "--fog" => {
+                a.params.fog_density = next(&mut i)?.parse()?;
+                a.params.fog = true;
+            }
             "--nofog" => a.params.fog = false,
             "--raw" => a.params.raw = true,
             "--aces" => a.params.aces = true,
@@ -111,6 +119,8 @@ fn parse_args() -> Result<Args> {
             }
             "--dim" => a.dim = next(&mut i)?.parse()?,
             "--info" => a.info = true,
+            "--no-games" => a.no_games = true,
+            "--list-maps" => a.list_maps = true,
             s if !s.starts_with("--") => a.map = PathBuf::from(s),
             s => return Err(anyhow!("unknown arg {}", s)),
         }
@@ -121,7 +131,19 @@ fn parse_args() -> Result<Args> {
 
 fn load_world(a: &Args) -> Result<world::World> {
     let t = Instant::now();
-    let data = std::fs::read(&a.map)?;
+    let content = fs::Content::scan(&a.game, !a.no_games);
+    if a.list_maps {
+        for m in content.list_maps() {
+            println!("{}", m);
+        }
+        std::process::exit(0);
+    }
+    let (data, map_gma) = if a.map.is_file() {
+        (std::fs::read(&a.map)?, None)
+    } else {
+        let name = a.map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        content.find_map(&name).ok_or_else(|| anyhow!("map {:?} not found on disk, in addons or workshop", a.map))?
+    };
     let bsp = bsp::Bsp::load(&data)?;
     eprintln!(
         "bsp v{} {} faces, {} texinfo, {} worldlights, hdr={}, {} entities",
@@ -141,7 +163,7 @@ fn load_world(a: &Args) -> Result<world::World> {
         Some(p) => Some(bsp::Bsp::load(&std::fs::read(p)?)?),
         None => None,
     };
-    let fs = fs::GameFs::new(&a.game, bsp.pakfile.clone());
+    let fs = fs::GameFs::new(content, bsp.pakfile.clone(), map_gma);
     let mut w = world::build(&bsp, &fs, ind.as_ref());
     apply_spots(&mut w, &a.spots, a.dim);
     if a.info {
