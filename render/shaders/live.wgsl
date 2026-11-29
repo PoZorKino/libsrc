@@ -36,6 +36,18 @@ fn visible(o: vec3f, d: vec3f, tmax: f32) -> bool {
     return h.kind == RAY_QUERY_INTERSECTION_NONE;
 }
 
+fn snap(p: vec3f, n: vec3f) -> vec3f {
+    var rq: ray_query;
+    let o = p + n * 24.0;
+    rayQueryInitialize(&rq, acc, RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.0, 30.0, o, -n));
+    rayQueryProceed(&rq);
+    let h = rayQueryGetCommittedIntersection(&rq);
+    if (h.kind == RAY_QUERY_INTERSECTION_NONE) {
+        return p + n * 2.0;
+    }
+    return o - n * h.t + n * 1.0;
+}
+
 fn hash(x: u32) -> u32 {
     var v = x;
     v ^= v >> 16u;
@@ -60,7 +72,7 @@ fn direct(@builtin(global_invocation_id) id: vec3u) {
     let lx = luxels[idx];
     let p = lx.pos;
     let n = lx.n;
-    let ro = p + n * 2.0;
+    let ro = snap(p, n);
     if (lpc.sky_rays == 999u) {
         textureStore(live_out, vec2i(i32(lx.xy & 0xffffu), i32(lx.xy >> 16u)), vec4f(n * 0.5 + 0.5, 1.0));
         return;
@@ -137,7 +149,7 @@ fn bounce(@builtin(global_invocation_id) id: vec3u) {
     let lx = luxels[idx];
     let p = lx.pos;
     let n = lx.n;
-    let ro = p + n * 2.0;
+    let ro = snap(p, n);
     var seed = hash(idx * 7919u + lpc.seed * 104729u + 17u);
     var t = vec3f(1.0, 0.0, 0.0);
     if (abs(n.x) > 0.9) {
