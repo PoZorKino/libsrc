@@ -1,7 +1,11 @@
 @group(0) @binding(26) var acc_l: acceleration_structure;
 
 fn contact(l: Light, p: vec3f, ng: vec3f, ld: vec3f) -> f32 {
-    var tmax = 96.0;
+    return ray_vis(l, p, ng, ld, 96.0);
+}
+
+fn ray_vis(l: Light, p: vec3f, ng: vec3f, ld: vec3f, reach: f32) -> f32 {
+    var tmax = reach;
     if (l.kind != KIND_SUN) {
         tmax = min(tmax, length(l.pos - p) - 2.0);
     }
@@ -60,14 +64,16 @@ fn geo_normal(px: vec2i, p: vec3f, size: vec2u, fallback: vec3f) -> vec3f {
 }
 
 var<workgroup> tile_max: atomic<u32>;
+var<workgroup> tile_min: atomic<u32>;
 var<workgroup> tile_count: atomic<u32>;
-var<workgroup> tile_lights: array<u32, 512>;
+var<workgroup> tile_lights: array<u32, 1024>;
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u) {
     let size = vec2u(frame.screen.xy);
     if (li == 0u) {
         atomicStore(&tile_max, 0u);
+        atomicStore(&tile_min, 0x7f7fffffu);
         atomicStore(&tile_count, 0u);
     }
     workgroupBarrier();
@@ -79,21 +85,25 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
         lin = frame.shadow_params.w / d;
     }
     atomicMax(&tile_max, bitcast<u32>(min(lin, 1e8)));
+    if (inside && d > 0.0) {
+        atomicMin(&tile_min, bitcast<u32>(lin));
+    }
     workgroupBarrier();
     let zmax = bitcast<f32>(atomicLoad(&tile_max));
+    let zmin = min(bitcast<f32>(atomicLoad(&tile_min)), zmax);
     let t0 = vec2f(wg.xy * 16u) * frame.screen.zw * 2.0 - 1.0;
     let t1 = vec2f(wg.xy * 16u + 16u) * frame.screen.zw * 2.0 - 1.0;
     let nl = frame.counts.x;
     for (var i = li; i < nl; i += 256u) {
-        if (light_in_tile(lights[i], t0, t1, zmax)) {
+        if (light_in_tile_z(lights[i], t0, t1, zmin, zmax)) {
             let k = atomicAdd(&tile_count, 1u);
-            if (k < 512u) {
+            if (k < 1024u) {
                 tile_lights[k] = i;
             }
         }
     }
     workgroupBarrier();
-    let tn = min(atomicLoad(&tile_count), 512u);
+    let tn = min(atomicLoad(&tile_count), 1024u);
     if (!inside) {
         return;
     }
@@ -158,9 +168,6 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 let ng = geo_normal(px, p, size, n);
                 for (var j = 0u; j < tn; j++) {
                     let l = lights[tile_lights[j]];
-                    if (estimate && mode == 2u && l.extra.y > 0.5) {
-                        continue;
-                    }
                     let lf = light_falloff(l, p);
                     if (lf.w <= 0.0) {
                         continue;
@@ -175,8 +182,10 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                     }
                     let contrib = max(l.color.x, max(l.color.y, l.color.z)) * lf.w * ndl;
                     var sh = 0.0;
-                    if (contrib < 0.03) {
-                        sh = shadow_hard(l, p + ng * 2.0) * term;
+                    if (contrib < 0.002) {
+                        sh = term;
+                    } else if (l.shadow < 0 || contrib < 0.03) {
+                        sh = ray_vis(l, p, ng, lf.xyz, 1e5) * term;
                     } else {
                         sh = shadow_soft(l, p, ng, noise) * term;
                         if (sh > 0.0) {
@@ -392,13 +401,13 @@ fn scatter(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_i
         let l = lights[i];
         if (l.kind != KIND_SUN && l.shadow >= 0 && light_in_tile(l, t0, t1, zmax)) {
             let k = atomicAdd(&tile_count, 1u);
-            if (k < 512u) {
+            if (k < 1024u) {
                 tile_lights[k] = i;
             }
         }
     }
     workgroupBarrier();
-    let tn = min(atomicLoad(&tile_count), 512u);
+    let tn = min(atomicLoad(&tile_count), 1024u);
     if (!inside) {
         return;
     }
