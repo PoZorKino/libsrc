@@ -1,5 +1,6 @@
 mod app;
 mod bsp;
+mod editor;
 mod fs;
 mod ui;
 mod gma;
@@ -41,6 +42,7 @@ pub struct Args {
     list_maps: bool,
     ui_shot: Option<PathBuf>,
     switch_to: Vec<String>,
+    select: Option<usize>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -63,6 +65,7 @@ fn parse_args() -> Result<Args> {
         list_maps: false,
         ui_shot: None,
         switch_to: vec![],
+        select: None,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -122,6 +125,7 @@ fn parse_args() -> Result<Args> {
             "--info" => a.info = true,
             "--no-games" => a.no_games = true,
             "--list-maps" => a.list_maps = true,
+            "--select" => a.select = Some(next(&mut i)?.parse()?),
             "--switch-to" => a.switch_to.push(next(&mut i)?),
             "--ui-shot" => a.ui_shot = Some(PathBuf::from(next(&mut i)?)),
             s if !s.starts_with("--") => a.map = PathBuf::from(s),

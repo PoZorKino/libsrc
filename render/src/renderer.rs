@@ -62,6 +62,7 @@ struct GpuLight {
     atten: [f32; 3],
     shadow: i32,
     cone: [f32; 4],
+    extra: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -126,6 +127,29 @@ impl Default for Params {
             raw: false,
             aces: false,
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Want {
+    None,
+    Layer,
+    Cube,
+    Sun,
+}
+
+const EXTRA_LAYERS: u32 = 8;
+const EXTRA_CUBES: u32 = 16;
+const MAX_LIGHTS: usize = 4096;
+
+fn want(l: &crate::world::Light) -> Want {
+    if !l.shadows {
+        return Want::None;
+    }
+    match l.kind {
+        LightKind::Sun => Want::Sun,
+        LightKind::Spot if l.stopdot2 > 0.05 => Want::Layer,
+        _ => Want::Cube,
     }
 }
 
@@ -201,6 +225,9 @@ pub struct Renderer {
     start: std::time::Instant,
     sky_cam: Option<(Vec3, f32)>,
     pub capture_ui: bool,
+    free_layers: Vec<u32>,
+    free_cubes: Vec<u32>,
+    slot_want: Vec<Want>,
 }
 
 fn spv(name: &str) -> &'static [u8] {
@@ -384,7 +411,7 @@ impl Renderer {
         order.sort_by(|&a, &b| {
             world.lights[b].color.max_element().partial_cmp(&world.lights[a].color.max_element()).unwrap()
         });
-        let mut n_layers = 0u32;
+        let mut n_layers = CASCADES as u32;
         let mut n_cubes = 0u32;
         let mut have_sun = false;
         for &i in &order {
@@ -393,9 +420,6 @@ impl Renderer {
                 have_sun = true;
                 slots[i] = Slot::Sun(0);
             }
-        }
-        if have_sun {
-            n_layers = CASCADES as u32;
         }
         for &i in &order {
             let l = &world.lights[i];
@@ -415,6 +439,11 @@ impl Renderer {
                 _ => {}
             }
         }
+        let free_layers: Vec<u32> = (n_layers..n_layers + EXTRA_LAYERS).rev().collect();
+        n_layers += EXTRA_LAYERS;
+        let free_cubes: Vec<u32> = (n_cubes..n_cubes + EXTRA_CUBES).rev().collect();
+        n_cubes += EXTRA_CUBES;
+        let slot_want: Vec<Want> = world.lights.iter().map(want).collect();
         let sky_n = if world.sky_ambient.max_element() > 0.0 { SKY_DIRS } else { 0 };
         let sky_base = n_layers;
         n_layers += sky_n;
@@ -503,7 +532,7 @@ impl Renderer {
             "frame",
         )?;
         let light_buf = ctx.buffer(
-            (std::mem::size_of::<GpuLight>() * world.lights.len().max(1)) as u64,
+            (std::mem::size_of::<GpuLight>() * MAX_LIGHTS) as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::CpuToGpu,
             "lights",
@@ -790,6 +819,9 @@ impl Renderer {
             start: std::time::Instant::now(),
             sky_cam: world.sky_cam,
             capture_ui: false,
+            free_layers,
+            free_cubes,
+            slot_want,
         };
         r.write_sets();
         eprintln!("renderer ready in {:.2}s", t0.elapsed().as_secs_f32());
@@ -959,6 +991,7 @@ impl Renderer {
         capture: Option<vk::Buffer>,
         ui: Option<&mut dyn FnMut(vk::CommandBuffer, u32, u32)>,
     ) -> Result<()> {
+        self.fix_slots();
         let ctx = &self.ctx;
         let d = &ctx.device;
         let (w, h) = (self.targets.w, self.targets.h);
@@ -1024,6 +1057,7 @@ impl Renderer {
                 atten: l.atten.into(),
                 shadow,
                 cone: [l.stopdot, l.stopdot2, near, far],
+                extra: [if l.volumetric { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             });
         }
         let _ = sun_dir;
@@ -1361,6 +1395,72 @@ impl Renderer {
         enc.write_header()?.write_image_data(&img)?;
         self.ctx.destroy_buffer(buf);
         Ok(())
+    }
+
+    fn free_slot(&mut self, i: usize) {
+        match self.slots[i] {
+            Slot::Layer(k) => self.free_layers.push(k),
+            Slot::Cube(k) => self.free_cubes.push(k),
+            _ => {}
+        }
+        self.slots[i] = Slot::None;
+    }
+
+    fn fix_slots(&mut self) {
+        for i in 0..self.lights.len() {
+            let w = want(&self.lights[i]);
+            if w == self.slot_want[i] {
+                continue;
+            }
+            self.slot_want[i] = w;
+            self.free_slot(i);
+            self.slots[i] = match w {
+                Want::None => Slot::None,
+                Want::Layer => self.free_layers.pop().map(Slot::Layer).unwrap_or(Slot::None),
+                Want::Cube => self.free_cubes.pop().map(Slot::Cube).unwrap_or(Slot::None),
+                Want::Sun => {
+                    if self.slots.iter().any(|s| matches!(s, Slot::Sun(_))) {
+                        Slot::None
+                    } else {
+                        Slot::Sun(0)
+                    }
+                }
+            };
+            self.dirty[i] = true;
+        }
+    }
+
+    pub fn add_light(&mut self, l: crate::world::Light) -> Option<usize> {
+        if self.lights.len() >= MAX_LIGHTS {
+            return None;
+        }
+        self.lights.push(l);
+        self.slots.push(Slot::None);
+        self.slot_want.push(Want::None);
+        self.dirty.push(true);
+        let i = self.lights.len() - 1;
+        self.slot_want[i] = if want(&self.lights[i]) == Want::None { Want::Cube } else { Want::None };
+        Some(i)
+    }
+
+    pub fn remove_light(&mut self, i: usize) {
+        if i >= self.lights.len() {
+            return;
+        }
+        self.free_slot(i);
+        self.lights.remove(i);
+        self.slots.remove(i);
+        self.slot_want.remove(i);
+        self.dirty.remove(i);
+    }
+
+    pub fn has_shadow_slot(&self, i: usize) -> bool {
+        !matches!(self.slots.get(i), Some(Slot::None) | None)
+    }
+
+    pub fn view_proj(&self, cam: &Camera) -> Mat4 {
+        let (w, h) = (self.targets.w, self.targets.h);
+        cam.proj(w as f32 / h as f32) * cam.view()
     }
 
     pub fn light_count(&self) -> usize {

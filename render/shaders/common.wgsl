@@ -34,6 +34,7 @@ struct Light {
     atten: vec3f,
     shadow: i32,
     cone: vec4f,
+    extra: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -354,7 +355,7 @@ fn hg(cos_t: f32, g: f32) -> f32 {
 
 fn scatter_light(l: Light, o: vec3f, rd: vec3f, tmax: f32, noise: f32) -> vec3f {
     let sigma = frame.params.z;
-    if (l.shadow < 0) {
+    if (l.shadow < 0 || l.extra.x < 0.5) {
         return vec3f(0.0);
     }
     let oc = o - l.pos;

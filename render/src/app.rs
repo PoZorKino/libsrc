@@ -1,5 +1,5 @@
 use crate::renderer::{Camera, Params, Renderer};
-use crate::{apply_moves, fs, initial_camera, load_world, ui, vkctx, world, Args, Swap, SWAP_FMT};
+use crate::{apply_moves, editor, fs, initial_camera, load_world, ui, vkctx, world, Args, Swap, SWAP_FMT};
 use anyhow::Result;
 use ash::vk;
 use glam::Vec3;
@@ -60,8 +60,7 @@ pub struct App {
     pub current_map: String,
     pub pending_load: Option<String>,
     pub status: String,
-    pub base_colors: Vec<Vec3>,
-    pub light_mult: Vec<f32>,
+    pub editor: editor::Editor,
     pub cam_speed: f32,
     pub shot_request: bool,
     pub frame_count: u64,
@@ -96,8 +95,7 @@ impl App {
             current_map,
             pending_load: None,
             status: String::new(),
-            base_colors: vec![],
-            light_mult: vec![],
+            editor: editor::Editor::new(),
             cam_speed: 400.0,
             shot_request: false,
             frame_count: 0,
@@ -106,11 +104,8 @@ impl App {
     }
 
     fn reset_lights(&mut self) {
-        if let Some(r) = &self.renderer {
-            self.base_colors = r.lights.iter().map(|l| l.color).collect();
-            self.light_mult = vec![1.0; r.lights.len()];
-            self.selected = 0;
-        }
+        self.editor.selected = None;
+        self.editor.show_props = false;
     }
 
     fn reload(&mut self, name: String) {
@@ -148,6 +143,10 @@ impl App {
     }
 
     fn draw_ui(&mut self, ctx: &egui::Context) {
+        if let Some(r) = self.renderer.as_mut() {
+            self.editor.viewport(ctx, r, &self.cam);
+            self.editor.properties(ctx, r, &mut self.cam);
+        }
         if !self.show_ui {
             return;
         }
@@ -195,34 +194,34 @@ impl App {
                 if let Some(r) = self.renderer.as_mut() {
                     let n = r.lights.len();
                     egui::CollapsingHeader::new(format!("lights ({})", n)).default_open(true).show(ui, |ui| {
-                        if n == 0 {
-                            ui.label("no lights in this map");
-                            return;
+                        ui.checkbox(&mut self.editor.enabled, "light editor  [L]");
+                        if ui.button("add light at camera  [Ins]").clicked() {
+                            let l = editor::new_light(&self.cam);
+                            self.editor.add(r, l);
                         }
-                        let mut sel = self.selected.min(n - 1);
-                        ui.add(egui::Slider::new(&mut sel, 0..=n - 1).text("light  [Tab]"));
-                        self.selected = sel;
-                        let l = &r.lights[sel];
-                        ui.label(format!("{:?}  at {:.0} {:.0} {:.0}", l.kind, l.pos.x, l.pos.y, l.pos.z));
-                        ui.horizontal(|ui| {
-                            if ui.button("to camera [G]").clicked() {
-                                r.lights[sel].pos = self.cam.pos + self.cam.forward() * 16.0;
-                                r.dirty[sel] = true;
+                        match self.editor.selected {
+                            Some(sel) if sel < n => {
+                                let l = &r.lights[sel];
+                                ui.label(format!("selected {}: {:?} at {:.0} {:.0} {:.0}", sel, l.kind, l.pos.x, l.pos.y, l.pos.z));
+                                ui.horizontal(|ui| {
+                                    if ui.button("properties").clicked() {
+                                        self.editor.show_props = true;
+                                    }
+                                    if ui.button("to camera [G]").clicked() {
+                                        r.lights[sel].pos = self.cam.pos + self.cam.forward() * 16.0;
+                                        r.dirty[sel] = true;
+                                    }
+                                    if ui.button("aim [H]").clicked() {
+                                        r.lights[sel].dir = self.cam.forward();
+                                        r.dirty[sel] = true;
+                                    }
+                                });
                             }
-                            if ui.button("aim where i look [H]").clicked() {
-                                r.lights[sel].dir = self.cam.forward();
-                                r.dirty[sel] = true;
+                            _ => {
+                                ui.label("click a light square to select it");
                             }
-                        });
-                        if sel < self.light_mult.len()
-                            && ui.add(egui::Slider::new(&mut self.light_mult[sel], 0.0..=30.0).text("brightness")).changed()
-                        {
-                            r.lights[sel].color = self.base_colors[sel] * self.light_mult[sel];
                         }
-                        if ui.button("fly to light").clicked() {
-                            self.cam.pos = r.lights[sel].pos - self.cam.forward() * 120.0;
-                        }
-                        ui.label("move it: arrows + PgUp/PgDn");
+                        ui.label("drag the arrows to move, Tab: next, Del: delete");
                     });
                 }
                 egui::CollapsingHeader::new("camera").default_open(false).show(ui, |ui| {
@@ -260,12 +259,25 @@ impl App {
         }
         let Some(r) = self.renderer.as_mut() else { return };
         let n = r.light_count();
+        if k == KeyCode::Insert {
+            let l = editor::new_light(&self.cam);
+            self.editor.add(r, l);
+            return;
+        }
+        if k == KeyCode::KeyL {
+            self.editor.enabled = !self.editor.enabled;
+            return;
+        }
         if n == 0 {
             return;
         }
-        let i = self.selected.min(n - 1);
+        let i = self.editor.selected.unwrap_or(0).min(n - 1);
         match k {
-            KeyCode::Tab => self.selected = (i + 1) % n,
+            KeyCode::Tab => {
+                self.editor.selected = Some(if self.editor.selected.is_some() { (i + 1) % n } else { 0 });
+                self.editor.show_props = true;
+            }
+            KeyCode::Delete => self.editor.delete_selected(r),
             KeyCode::KeyG => {
                 r.lights[i].pos = self.cam.pos + self.cam.forward() * 16.0;
                 r.dirty[i] = true;
@@ -333,10 +345,9 @@ impl App {
         if k(KeyCode::PageDown) {
             lm -= Vec3::Z;
         }
-        let sel = self.selected;
+        let sel = self.editor.selected;
         let Some(r) = self.renderer.as_mut() else { return };
-        if lm != Vec3::ZERO && r.light_count() > 0 {
-            let i = sel.min(r.light_count() - 1);
+        if let (true, Some(i)) = (lm != Vec3::ZERO, sel.filter(|&i| i < r.light_count())) {
             r.lights[i].pos += lm * 200.0 * dt;
             r.dirty[i] = true;
         }
@@ -526,6 +537,10 @@ impl ApplicationHandler for App {
         self.swap = Some(swap);
         self.window = Some(window);
         self.reset_lights();
+        if let Some(s) = self.args.select {
+            self.editor.selected = Some(s);
+            self.editor.show_props = true;
+        }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {

@@ -50,6 +50,8 @@ pub struct Light {
     pub stopdot2: f32,
     pub exponent: f32,
     pub range: f32,
+    pub shadows: bool,
+    pub volumetric: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -158,7 +160,7 @@ fn dot4(v: &[f32; 4], p: [f32; 3]) -> f32 {
     v[0] * p[0] + v[1] * p[1] + v[2] * p[2] + v[3]
 }
 
-fn light_range(color: Vec3, c: f32, l: f32, q: f32, radius: f32) -> f32 {
+pub fn light_range(color: Vec3, c: f32, l: f32, q: f32, radius: f32) -> f32 {
     if radius > 0.0 {
         return radius;
     }
@@ -596,6 +598,8 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>) -> World {
             stopdot2: wl.stopdot2,
             exponent: wl.exponent,
             range: if kind == LightKind::Sun { 1e9 } else { light_range(color, c, l, q, wl.radius) },
+            shadows: true,
+            volumetric: true,
         });
     }
 
