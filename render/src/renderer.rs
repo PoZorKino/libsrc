@@ -140,7 +140,6 @@ enum Want {
 
 const EXTRA_LAYERS: u32 = 8;
 const EXTRA_CUBES: u32 = 16;
-const MAX_LIGHTS: usize = 4096;
 
 fn want(l: &crate::world::Light) -> Want {
     if !l.shadows {
@@ -532,7 +531,7 @@ impl Renderer {
             "frame",
         )?;
         let light_buf = ctx.buffer(
-            (std::mem::size_of::<GpuLight>() * MAX_LIGHTS) as u64,
+            (std::mem::size_of::<GpuLight>() * (world.lights.len() + 1024)) as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::CpuToGpu,
             "lights",
@@ -1431,7 +1430,7 @@ impl Renderer {
     }
 
     pub fn add_light(&mut self, l: crate::world::Light) -> Option<usize> {
-        if self.lights.len() >= MAX_LIGHTS {
+        if (self.lights.len() + 1) * std::mem::size_of::<GpuLight>() > self.light_buf.size as usize {
             return None;
         }
         self.lights.push(l);
