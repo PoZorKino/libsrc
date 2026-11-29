@@ -113,10 +113,7 @@ fn load_block(fs: &GameFs, path: &str, depth: u32) -> Option<(String, Vec<(Strin
         for (k, v) in &body {
             if k == "replace" || k == "insert" {
                 if let Kv::Block(items) = v {
-                    for (ik, iv) in items {
-                        base.retain(|(bk, _)| bk != ik);
-                        base.push((ik.clone(), iv.clone()));
-                    }
+                    merge(&mut base, items);
                 }
             }
         }
@@ -125,11 +122,47 @@ fn load_block(fs: &GameFs, path: &str, depth: u32) -> Option<(String, Vec<(Strin
     Some((shader, body))
 }
 
+fn merge(base: &mut Vec<(String, Kv)>, items: &[(String, Kv)]) {
+    for (ik, iv) in items {
+        let existing = base.iter_mut().find(|(bk, _)| bk == ik);
+        match (existing, iv) {
+            (Some((_, Kv::Block(bb))), Kv::Block(ib)) => merge(bb, ib),
+            (Some(e), _) => e.1 = iv.clone(),
+            (None, _) => base.push((ik.clone(), iv.clone())),
+        }
+    }
+}
+
+fn flatten(shader: &str, body: Vec<(String, Kv)>) -> Vec<(String, Kv)> {
+    let mut out: Vec<(String, Kv)> = Vec::new();
+    let mut late: Vec<(String, Kv)> = Vec::new();
+    for (k, v) in body {
+        match &v {
+            Kv::Block(b) => {
+                let take = k.starts_with(">=dx9")
+                    || k == "dx9"
+                    || k.starts_with("gpu>=")
+                    || k == format!("{}_dx9", shader)
+                    || k == format!("{}_hdr_dx9", shader)
+                    || k == ">dx80";
+                if take {
+                    late.extend(b.iter().filter(|(_, x)| matches!(x, Kv::Str(_))).cloned());
+                }
+                out.push((k, v));
+            }
+            _ => out.push((k, v)),
+        }
+    }
+    out.extend(late);
+    out
+}
+
 pub fn load(fs: &GameFs, name: &str) -> Option<Material> {
     let n = name.to_lowercase().replace('\\', "/");
     let path = if n.starts_with("materials/") { n.clone() } else { format!("materials/{}", n) };
     let path = if path.ends_with(".vmt") { path } else { format!("{}.vmt", path) };
     let (shader, b) = load_block(fs, &path, 0)?;
+    let b = flatten(&shader, b);
     Some(Material {
         unlit: shader.contains("unlit"),
         shader,

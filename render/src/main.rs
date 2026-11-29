@@ -171,6 +171,12 @@ pub fn load_world(a: &Args) -> Result<world::World> {
         None => None,
     };
     let fs = fs::GameFs::new(content, bsp.pakfile.clone(), map_gma);
+    if let Ok(c) = std::env::var("SRCRENDER_CAT") {
+        for p in c.split(';') {
+            eprintln!("=== {}
+{}", p, fs.read(p).map(|d| String::from_utf8_lossy(&d).into_owned()).unwrap_or("<none>".into()));
+        }
+    }
     let mut w = world::build(&bsp, &fs, ind.as_ref());
     apply_spots(&mut w, &a.spots, a.dim);
     if a.info {

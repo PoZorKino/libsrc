@@ -968,8 +968,8 @@ impl Renderer {
     }
 
     fn sun_cascades(&self, cam: &Camera, aspect: f32, dir: Vec3) -> ([Mat4; CASCADES], [f32; CASCADES]) {
-        let far = (self.scene_radius * 2.0).min(6000.0);
-        let lambda = 0.8;
+        let far = (self.scene_radius * 2.0).min(20000.0);
+        let lambda = 0.9;
         let mut splits = [0f32; CASCADES];
         for (i, s) in splits.iter_mut().enumerate() {
             let t = (i + 1) as f32 / CASCADES as f32;

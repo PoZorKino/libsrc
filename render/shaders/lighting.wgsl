@@ -1,3 +1,35 @@
+fn wpos_at(q: vec2i, size: vec2u) -> vec4f {
+    let c = clamp(q, vec2i(0), vec2i(size) - 1);
+    let dd = textureLoad(gb_depth, c, 0);
+    let u = (vec2f(c) + 0.5) * frame.screen.zw * 2.0 - 1.0;
+    let w = frame.inv_view_proj * vec4f(u, max(dd, 1e-7), 1.0);
+    return vec4f(w.xyz / w.w, dd);
+}
+
+fn geo_normal(px: vec2i, p: vec3f, size: vec2u, fallback: vec3f) -> vec3f {
+    let r = wpos_at(px + vec2i(1, 0), size);
+    let l = wpos_at(px - vec2i(1, 0), size);
+    let u = wpos_at(px + vec2i(0, 1), size);
+    let d = wpos_at(px - vec2i(0, 1), size);
+    var dx = r.xyz - p;
+    if (length(p - l.xyz) < length(dx) || r.w <= 0.0) {
+        dx = p - l.xyz;
+    }
+    var dy = u.xyz - p;
+    if (length(p - d.xyz) < length(dy) || u.w <= 0.0) {
+        dy = p - d.xyz;
+    }
+    var g = cross(dx, dy);
+    if (length(g) < 1e-8) {
+        return fallback;
+    }
+    g = normalize(g);
+    if (dot(g, fallback) < 0.0) {
+        g = -g;
+    }
+    return g;
+}
+
 var<workgroup> tile_max: atomic<u32>;
 var<workgroup> tile_count: atomic<u32>;
 var<workgroup> tile_lights: array<u32, 512>;
@@ -93,6 +125,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
             var direct = vec3f(0.0);
             if (mode != 0u && mode != 3u) {
                 let noise = ign(vec2f(id.xy));
+                let ng = geo_normal(px, p, size, n);
                 for (var j = 0u; j < tn; j++) {
                     let l = lights[tile_lights[j]];
                     if (estimate && l.extra.y > 0.5) {
@@ -106,7 +139,11 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                     if (ndl <= 0.0) {
                         continue;
                     }
-                    let sh = shadow_soft(l, p, n, noise);
+                    let term = smoothstep(0.0, 0.08, dot(ng, lf.xyz));
+                    if (term <= 0.0) {
+                        continue;
+                    }
+                    let sh = shadow_soft(l, p, ng, noise) * term;
                     direct += l.color * (lf.w * ndl * sh);
                 }
                 direct += frame.sky_ambient.rgb * sky_visibility(p, n, noise);
@@ -124,6 +161,13 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 color = baked;
             } else if (mode == 4u) {
                 color = direct;
+            } else if (mode == 7u) {
+                color = vec3f(0.0);
+                if (frame.extra.x != 0xffffffffu) {
+                    let l = lights[frame.extra.x];
+                    let ng2 = geo_normal(px, p, size, n);
+                    color = vec3f(shadow_soft(l, p, ng2, 0.5), shadow_hard(l, p), f32(sun_cascade(p) + 1) * 0.25);
+                }
             } else if (mode == 6u) {
                 let ci = sun_cascade(p);
                 var cc = vec3f(0.3);
