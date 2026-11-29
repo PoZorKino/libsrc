@@ -129,7 +129,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
                 let ng = geo_normal(px, p, size, n);
                 for (var j = 0u; j < tn; j++) {
                     let l = lights[tile_lights[j]];
-                    if (estimate && l.extra.y > 0.5) {
+                    if (estimate && mode == 2u && l.extra.y > 0.5) {
                         continue;
                     }
                     let lf = light_falloff(l, p);
