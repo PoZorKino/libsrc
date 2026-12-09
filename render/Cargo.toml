@@ -17,6 +17,8 @@ lzma-rs = "0.3"
 egui = { version = "0.31", features = ["bytemuck"] }
 egui-winit = "0.31"
 rapier3d = "0.36.1"
+half = "2"
+lz4_flex = "0.11"
 
 [profile.dev]
 opt-level = 1

@@ -241,6 +241,9 @@ pub struct Renderer {
     lrest: Image,
     ldelta: Image,
     relight: bool,
+    luxel_xy: Vec<u32>,
+    bake_base: u64,
+    bake_lights: Vec<crate::world::Light>,
     p_relight: vk::Pipeline,
     budget_buf: Buffer,
     live_snap: Vec<[f32; 18]>,
@@ -1185,6 +1188,18 @@ impl Renderer {
             need_bake: std::env::var("SRCRENDER_NO_BAKE").is_err(),
             relight: false,
             p_relight,
+            luxel_xy: world.luxels.iter().map(|l| l.xy).collect(),
+            bake_lights: world.lights.clone(),
+            bake_base: {
+                let mut h = crate::bakecache::Hasher::new();
+                h.bytes(bytemuck::cast_slice(&world.luxels));
+                for v in &world.vertices {
+                    h.bytes(bytemuck::cast_slice(&v.pos));
+                }
+                h.bytes(spv("live"));
+                h.bytes(&[LIVE_TARGET as u8, BAKE_BOUNCES as u8]);
+                h.finish()
+            },
             live_delta: seeded,
             live_orig: if seeded { world.lights.clone() } else { Vec::new() },
             live_chg: Vec::new(),
@@ -1290,6 +1305,93 @@ impl Renderer {
             })?;
         }
         eprintln!("light baked in {:.2}s ({} direct + {} bounce passes)", t.elapsed().as_secs_f32(), LIVE_TARGET, BAKE_BOUNCES);
+        Ok(())
+    }
+
+    fn read_image(&self, img: &Image, texel: u64) -> Result<Vec<u8>> {
+        let (w, h) = (img.extent.width, img.extent.height);
+        let size = w as u64 * h as u64 * texel;
+        let buf = self.ctx.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuToCpu, "bake readback")?;
+        self.ctx.one_time(|cmd| unsafe {
+            self.ctx.memory_barrier(cmd);
+            self.ctx.device.cmd_copy_image_to_buffer(
+                cmd,
+                img.image,
+                vk::ImageLayout::GENERAL,
+                buf.buf,
+                &[vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
+                }],
+            );
+        })?;
+        let out = unsafe { std::slice::from_raw_parts(buf.ptr(), size as usize) }.to_vec();
+        self.ctx.destroy_buffer(buf);
+        Ok(out)
+    }
+
+    fn write_image(&self, img: &Image, data: &[u8]) -> Result<()> {
+        self.ctx.upload_images(&[(img, vec![data])])?;
+        self.ctx.one_time(|cmd| {
+            self.ctx.img_barrier(cmd, img, vk::ImageLayout::READ_ONLY_OPTIMAL, vk::ImageLayout::GENERAL);
+        })
+    }
+
+    fn save_bake(&self, key: u64) -> Result<()> {
+        let t = std::time::Instant::now();
+        let w = self.live.extent.width as usize;
+        let f4 = |img: &Image| -> Result<Vec<f32>> { Ok(bytemuck::pod_collect_to_vec::<u8, f32>(&self.read_image(img, 16)?)) };
+        let live = f4(&self.live)?;
+        let bounce = f4(&self.live2)?;
+        let rest = f4(&self.lrest)?;
+        let mask = f4(&self.lmask)?;
+        let state: Vec<u32> = bytemuck::pod_collect_to_vec::<u8, u32>(&self.read_image(&self.lstate, 8)?);
+        let lux: Vec<crate::bakecache::Luxel> = self
+            .luxel_xy
+            .iter()
+            .map(|&xy| {
+                let i = (xy >> 16) as usize * w + (xy & 0xffff) as usize;
+                crate::bakecache::Luxel {
+                    live: [live[i * 4], live[i * 4 + 1], live[i * 4 + 2]],
+                    bounce: [bounce[i * 4], bounce[i * 4 + 1], bounce[i * 4 + 2]],
+                    rest: [rest[i * 4], rest[i * 4 + 1], rest[i * 4 + 2]],
+                    mask: [mask[i * 4], mask[i * 4 + 1], mask[i * 4 + 2], mask[i * 4 + 3]],
+                    state: [state[i * 2], state[i * 2 + 1]],
+                }
+            })
+            .collect();
+        let (p, bytes) = crate::bakecache::save("bake", key, &lux)?;
+        eprintln!("bake cached to {} ({} MB, {:.2}s)", p.display(), bytes >> 20, t.elapsed().as_secs_f32());
+        Ok(())
+    }
+
+    fn load_bake(&self, key: u64) -> Result<()> {
+        let t = std::time::Instant::now();
+        let lux = crate::bakecache::load("bake", key, self.luxel_xy.len())?;
+        let (w, h) = (self.live.extent.width as usize, self.live.extent.height as usize);
+        let mut live = vec![0f32; w * h * 4];
+        let mut bounce = vec![0f32; w * h * 4];
+        let mut rest = vec![0f32; w * h * 4];
+        let mut mask = vec![0f32; w * h * 4];
+        let mut state = vec![u32::MAX; w * h * 2];
+        for (l, &xy) in lux.iter().zip(&self.luxel_xy) {
+            let i = (xy >> 16) as usize * w + (xy & 0xffff) as usize;
+            live[i * 4..i * 4 + 4].copy_from_slice(&[l.live[0], l.live[1], l.live[2], 1.0]);
+            bounce[i * 4..i * 4 + 4].copy_from_slice(&[l.bounce[0], l.bounce[1], l.bounce[2], BAKE_BOUNCES as f32]);
+            rest[i * 4..i * 4 + 4].copy_from_slice(&[l.rest[0], l.rest[1], l.rest[2], LIVE_TARGET as f32]);
+            mask[i * 4..i * 4 + 4].copy_from_slice(&l.mask);
+            state[i * 2..i * 2 + 2].copy_from_slice(&l.state);
+        }
+        self.write_image(&self.live, bytemuck::cast_slice(&live))?;
+        self.write_image(&self.live2, bytemuck::cast_slice(&bounce))?;
+        self.write_image(&self.lrest, bytemuck::cast_slice(&rest))?;
+        self.write_image(&self.lmask, bytemuck::cast_slice(&mask))?;
+        self.write_image(&self.lstate, bytemuck::cast_slice(&state))?;
+        eprintln!("light loaded from bake cache in {:.2}s", t.elapsed().as_secs_f32());
         Ok(())
     }
 
@@ -1689,7 +1791,31 @@ impl Renderer {
         self.prev_view_proj = vp;
         if self.need_bake && self.luxel_count > 0 && (p.mode >= 8 || (p.gi && p.mode == 2)) {
             self.need_bake = false;
-            self.bake_live(parity)?;
+            if self.bake_lights.len() != self.lights.len() {
+                self.bake_lights = self.lights.clone();
+            }
+            let plain: Vec<GpuLight> = self.bake_lights.iter().map(gpu_light_plain).collect();
+            self.light_buf.write(0, &plain);
+            let key = {
+                let mut h = crate::bakecache::Hasher::new();
+                h.bytes(&self.bake_base.to_le_bytes());
+                for l in &self.bake_lights {
+                    h.bytes(bytemuck::cast_slice(&live_key(l)));
+                }
+                h.bytes(bytemuck::cast_slice(&[p.light_size, p.sun_angle, p.sky]));
+                h.finish()
+            };
+            let cached = std::env::var("SRCRENDER_REBAKE").is_err() && crate::bakecache::path("bake", key).exists() && self.load_bake(key).map_err(|e| eprintln!("bake cache unusable: {}", e)).is_ok();
+            if !cached {
+                eprintln!("no bake cache for this map state, baking");
+                self.bake_live(parity)?;
+                if let Err(e) = self.save_bake(key) {
+                    eprintln!("bake cache save failed: {}", e);
+                }
+            }
+            if !gpu_lights.is_empty() {
+                self.light_buf.write(0, &gpu_lights);
+            }
             self.live_snap = self.lights.iter().map(live_key).collect();
             self.live_params = [p.light_size, p.sun_angle, p.sky];
             self.live_global = false;
@@ -1700,7 +1826,7 @@ impl Renderer {
             self.bounce_left = 0;
             self.tier_frames = u32::MAX / 2;
             self.relight = true;
-            self.live_orig = self.lights.clone();
+            self.live_orig = self.bake_lights.clone();
             self.live_chg.clear();
             self.delta_restart = false;
         }
@@ -1869,6 +1995,7 @@ impl Renderer {
                 if fallback {
                     self.relight = false;
                     self.need_bake = true;
+                    self.bake_lights = self.lights.clone();
                     self.live_global = false;
                 } else if chg != self.live_chg {
                     self.live_chg = chg;
