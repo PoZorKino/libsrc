@@ -1,0 +1,460 @@
+#include "common.slang"
+
+[[vk::binding(26, 0)]] RaytracingAccelerationStructure acc_l;
+
+float ray_vis(Light l, float3 p, float3 ng, float3 ld, float reach) {
+    float tmax = reach;
+    if (l.kind != KIND_SUN) {
+        tmax = min(tmax, length(l.pos - p) - 2.0);
+    }
+    if (tmax <= 0.5) {
+        return 1.0;
+    }
+    RayDesc r;
+    r.Origin = p + ng * 0.75;
+    r.Direction = ld;
+    r.TMin = 0.05;
+    r.TMax = tmax;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> rq;
+    rq.TraceRayInline(acc_l, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE, 0xFF, r);
+    rq.Proceed();
+    return rq.CommittedStatus() == COMMITTED_NOTHING ? 1.0 : 0.0;
+}
+
+float contact(Light l, float3 p, float3 ng, float3 ld) {
+    if (l.kind == KIND_SUN) {
+        return ray_vis(l, p, ng, ld, 96.0);
+    }
+    return ray_vis(l, p, ng, ld, 1e5);
+}
+
+float4 wpos_at(int2 q, uint2 size) {
+    int2 c = clamp(q, int2(0), int2(size) - 1);
+    float dd = gb_depth.Load(int3(c, 0));
+    float2 u = (float2(c) + 0.5) * frame.screen.zw * 2.0 - 1.0;
+    float4 w = mul(frame.inv_view_proj, float4(u, max(dd, 1e-7), 1.0));
+    return float4(w.xyz / w.w, dd);
+}
+
+bool sun_map_ok(Light l, float3 p) {
+    int ci = sun_cascade(p);
+    if (ci < 0) {
+        return false;
+    }
+    float4 c = mul(shadow_mats[l.shadow + ci], float4(p, 1.0));
+    float2 uv = c.xy * 0.5 + 0.5;
+    return all(uv >= float2(0.0)) && all(uv <= float2(1.0)) && c.z <= 1.0;
+}
+
+float3 geo_normal(int2 px, float3 p, uint2 size, float3 fallback) {
+    float4 r = wpos_at(px + int2(1, 0), size);
+    float4 l = wpos_at(px - int2(1, 0), size);
+    float4 u = wpos_at(px + int2(0, 1), size);
+    float4 d = wpos_at(px - int2(0, 1), size);
+    float3 dx = r.xyz - p;
+    if (length(p - l.xyz) < length(dx) || r.w <= 0.0) {
+        dx = p - l.xyz;
+    }
+    float3 dy = u.xyz - p;
+    if (length(p - d.xyz) < length(dy) || u.w <= 0.0) {
+        dy = p - d.xyz;
+    }
+    float3 g = cross(dx, dy);
+    if (length(g) < 1e-8) {
+        return fallback;
+    }
+    g = normalize(g);
+    if (dot(g, fallback) < 0.0) {
+        g = -g;
+    }
+    if (dot(g, fallback) < 0.9) {
+        return fallback;
+    }
+    return g;
+}
+
+groupshared uint tile_max;
+groupshared uint tile_min;
+groupshared uint tile_count;
+groupshared uint tile_lights[1024];
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV_GroupID) {
+    uint2 size = uint2(frame.screen.xy);
+    if (li == 0u) {
+        tile_max = 0u;
+        tile_min = 0x7f7fffffu;
+        tile_count = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    bool inside = id.x < size.x && id.y < size.y;
+    int2 px = int2(min(id.xy, size - 1u));
+    float d = gb_depth.Load(int3(px, 0));
+    float lin = 1e9;
+    if (d > 0.0) {
+        lin = frame.shadow_params.w / d;
+    }
+    InterlockedMax(tile_max, asuint(min(lin, 1e8)));
+    if (inside && d > 0.0) {
+        InterlockedMin(tile_min, asuint(lin));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float zmax = asfloat(tile_max);
+    float zmin = min(asfloat(tile_min), zmax);
+    float2 t0 = float2(wg.xy * 16u) * frame.screen.zw * 2.0 - 1.0;
+    float2 t1 = float2(wg.xy * 16u + 16u) * frame.screen.zw * 2.0 - 1.0;
+    uint nl = frame.counts.x;
+    for (uint i = li; i < nl; i += 256u) {
+        if (light_in_tile_z(lights[i], t0, t1, zmin, zmax)) {
+            uint k;
+            InterlockedAdd(tile_count, 1u, k);
+            if (k < 1024u) {
+                tile_lights[k] = i;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint tn = min(tile_count, 1024u);
+    if (!inside) {
+        return;
+    }
+
+    float2 uv = (float2(id.xy) + 0.5) * frame.screen.zw;
+    float2 ndc = uv * 2.0 - 1.0;
+    uint mode = frame.counts.y;
+    float4 pn0 = mul(frame.inv_view_proj, float4(ndc, 1.0, 1.0));
+    float3 ray = normalize(pn0.xyz / pn0.w - frame.cam_pos.xyz);
+    float sky_t = saturate(ray.z * 1.5);
+    float3 color = lerp(float3(0.62, 0.70, 0.82), float3(0.22, 0.38, 0.72), sqrt(sky_t)) * frame.sky_ambient.w;
+    if (frame.sky_tex1.z == 1u) {
+        color = sky_sample(ray) * frame.sky_ambient.w;
+    } else if (frame.sky_tex1.z == 2u) {
+        color = sky_paint(ray) * frame.sky_ambient.w;
+    }
+    if (d > 0.0) {
+        float4 wp = mul(frame.inv_view_proj, float4(ndc, d, 1.0));
+        float3 p = wp.xyz / wp.w;
+        float3 albedo = gb_albedo.Load(int3(px, 0)).rgb;
+        float4 nf = gb_normal.Load(int3(px, 0));
+        uint flags = uint(nf.w + 0.5);
+        if ((flags & 8u) != 0u) {
+            lin = 1e9;
+        }
+        float3 n = normalize(nf.xyz);
+        if (dot(n, -ray) < 0.0) {
+            n = -n;
+        }
+        float4 lmv = gb_lmuv.Load(int3(px, 0));
+        float2 lmuv = lmv.xy;
+        if ((flags & 2u) != 0u) {
+            color = albedo;
+        } else if ((flags & 8u) != 0u) {
+            if ((flags & 16u) != 0u) {
+                color = albedo * lmv.xyz;
+            } else {
+                color = albedo * lm_full.SampleLevel(samp_clamp, lmuv, 0.0).rgb;
+            }
+            color = lerp(color, frame.sky_fog_color.rgb, lmv.w);
+        } else {
+            float3 baked = float3(0.0);
+            float3 indirect = float3(0.0);
+            bool estimate = false;
+            if ((flags & 16u) != 0u) {
+                baked = lmv.xyz;
+                estimate = true;
+            } else if (lmuv.x >= 0.0) {
+                baked = lm_full.SampleLevel(samp_clamp, lmuv, 0.0).rgb;
+                if ((frame.counts.w & 4u) != 0u) {
+                    indirect = lm_indirect.SampleLevel(samp_clamp, lmuv, 0.0).rgb;
+                } else {
+                    estimate = true;
+                }
+            }
+            float3 direct = float3(0.0);
+            if ((mode != 0u && mode != 3u && mode < 8u) || mode == 12u) {
+                float noise = ign(float2(id.xy));
+                float3 ng = geo_normal(px, p, size, n);
+                for (uint j = 0u; j < tn; j++) {
+                    Light l = lights[tile_lights[j]];
+                    float4 lf = light_falloff(l, p);
+                    if (lf.w <= 0.0) {
+                        continue;
+                    }
+                    float ndl = dot(n, lf.xyz);
+                    if (ndl <= 0.0) {
+                        continue;
+                    }
+                    float term = smoothstep(0.0, 0.08, dot(ng, lf.xyz));
+                    if (term <= 0.0) {
+                        continue;
+                    }
+                    float contrib = max(l.color.x, max(l.color.y, l.color.z)) * lf.w * ndl;
+                    float sh = 0.0;
+                    if (contrib < 0.0004) {
+                        sh = term;
+                    } else if (l.shadow < 0 || contrib < 0.03) {
+                        sh = ray_vis(l, p, ng, lf.xyz, 1e5) * term;
+                    } else {
+                        sh = shadow_soft(l, p, ng, noise) * term;
+                        if (sh > 0.0) {
+                            sh *= contact(l, p, ng, lf.xyz);
+                        }
+                    }
+                    direct += l.color * (lf.w * ndl * sh);
+                }
+                float sv = sky_visibility(p, n, noise);
+                if ((flags & 24u) == 0u && lmuv.x >= 0.0) {
+                    sv = skyvis_in.SampleLevel(samp_clamp, lmv.zw, 0.0).r;
+                }
+                direct += frame.sky_ambient.rgb * sv;
+                if (mode == 12u) {
+                    direct = float3(sv, frac(lmv.z * 512.0), frac(lmv.w * 512.0));
+                }
+                if (estimate) {
+                    indirect = max(baked - direct, float3(0.0)) * frame.params.y;
+                }
+            }
+            if (mode >= 8u && mode != 12u) {
+                float3 rest = baked;
+                float3 slots = float3(0.0);
+                float3 dbg = float3(0.0);
+                float3 bounce = float3(0.0);
+                if ((flags & 16u) == 0u && lmuv.x >= 0.0) {
+                    float2 lsz = float2(dims2(lrest_in));
+                    int2 lim = int2(lsz) - 1;
+                    float2 fp = lmv.zw * lsz - 0.5;
+                    float2 b0 = floor(fp);
+                    float2 fr = fp - b0;
+                    uint2 st0 = lstate_in.Load(int3(clamp(int2(round(fp)), int2(0), lim), 0)).xy;
+                    float4 mw = float4(0.0);
+                    float4 ww = float4(0.0);
+                    float4 miss = float4(0.0);
+                    float3 rs = float3(0.0);
+                    float rw = 0.0;
+                    for (int k = 0; k < 4; k++) {
+                        int2 o = int2(k & 1, k >> 1);
+                        int2 q = clamp(int2(b0) + o, int2(0), lim);
+                        float4 rv = lrest_in.Load(int3(q, 0));
+                        if (abs(rv.a) < 0.5) {
+                            continue;
+                        }
+                        float w = (o.x == 1 ? fr.x : 1.0 - fr.x) * (o.y == 1 ? fr.y : 1.0 - fr.y) + 1e-4;
+                        uint2 st = lstate_in.Load(int3(q, 0)).xy;
+                        float4 m = lmask_in.Load(int3(q, 0));
+                        float3 r = rv.rgb;
+                        for (uint t = 0u; t < 4u; t++) {
+                            uint lt = slot_of(st, t);
+                            if (lt >= nl) {
+                                continue;
+                            }
+                            bool in0 = false;
+                            for (uint j = 0u; j < 4u; j++) {
+                                if (slot_of(st0, j) == lt) {
+                                    in0 = true;
+                                }
+                            }
+                            if (!in0) {
+                                r += unshadowed(lights[lt], p, n) * m[t];
+                            }
+                        }
+                        for (uint j = 0u; j < 4u; j++) {
+                            uint lj = slot_of(st0, j);
+                            if (lj == 0xffffu) {
+                                continue;
+                            }
+                            bool found = false;
+                            for (uint t = 0u; t < 4u; t++) {
+                                if (slot_of(st, t) == lj) {
+                                    mw[j] += m[t] * w;
+                                    ww[j] += w;
+                                    found = true;
+                                }
+                            }
+                            if (!found) {
+                                miss[j] += w;
+                            }
+                        }
+                        rs += r * w;
+                        rw += w;
+                    }
+                    float noise = ign(float2(id.xy));
+                    float3 ng = geo_normal(px, p, size, n);
+                    float3 sub = float3(0.0);
+                    for (uint j = 0u; j < 4u; j++) {
+                        uint lj = slot_of(st0, j);
+                        if (lj >= nl) {
+                            continue;
+                        }
+                        Light l = lights[lj];
+                        float3 u = unshadowed(l, p, n);
+                        float mm = mw[j] / max(ww[j], 1e-6);
+                        if (ww[j] <= 0.0) {
+                            mm = 0.0;
+                        }
+                        sub += u * mm * miss[j];
+                        float ms = mm;
+                        float smw = 0.0;
+                        if (l.shadow >= 0 && (frame.counts.w & 2u) != 0u) {
+                            if (l.kind == KIND_SUN) {
+                                if (sun_map_ok(l, p)) {
+                                    float vz = dot(p - frame.cam_pos.xyz, frame.cam_fwd.xyz);
+                                    float far = frame.cascade_splits[3];
+                                    smw = 1.0 - smoothstep(far * 0.8, far, vz);
+                                }
+                            } else {
+                                smw = 1.0;
+                            }
+                        }
+                        if (smw > 0.0) {
+                            float4 lf = light_falloff(l, p);
+                            float sm = shadow_soft(l, p, ng, noise) * smoothstep(0.0, 0.08, dot(ng, lf.xyz));
+                            if (sm > 0.0) {
+                                sm *= contact(l, p, ng, lf.xyz);
+                            }
+                            ms = lerp(mm, sm, smw);
+                        }
+                        if (ww[j] <= 0.0 && smw <= 0.0) {
+                            continue;
+                        }
+                        slots += u * ms;
+                        if (j < 3u) {
+                            dbg[j] = ms;
+                        }
+                    }
+                    rest = max((rs - sub) / max(rw, 1e-4), float3(0.0));
+                    float2 ts = 1.0 / lsz;
+                    float3 bs = float3(0.0);
+                    float bw = 0.0;
+                    for (int by = -1; by <= 1; by++) {
+                        for (int bx = -1; bx <= 1; bx++) {
+                            float2 q = lmv.zw + float2(float(bx), float(by)) * ts * 0.75;
+                            float4 lv = lrest_in.SampleLevel(samp_clamp, q, 0.0);
+                            if (abs(lv.a) <= 0.5) {
+                                continue;
+                            }
+                            float w = (bx == 0 && by == 0) ? 1.0 : 0.6;
+                            bs += bounce_in.SampleLevel(samp_clamp, q, 0.0).rgb * w;
+                            bw += w;
+                        }
+                    }
+                    bounce = bs / max(bw, 1e-4) * frame.params.y;
+                }
+                if (mode == 8u) {
+                    color = albedo * (rest + slots + bounce);
+                } else if (mode == 10u) {
+                    color = dbg;
+                } else if (mode == 11u) {
+                    color = bounce;
+                } else {
+                    color = rest + slots;
+                }
+            } else if (mode == 0u) {
+                color = albedo * baked;
+            } else if (mode == 1u) {
+                color = albedo * (direct + frame.fog_color.w);
+            } else if (mode == 2u) {
+                color = albedo * (direct + indirect);
+            } else if (mode == 3u) {
+                color = baked;
+            } else if (mode == 4u || mode == 12u) {
+                color = direct;
+            } else if (mode == 7u) {
+                color = float3(0.0);
+                if (frame.extra.x != 0xffffffffu) {
+                    Light l = lights[frame.extra.x];
+                    float3 ng2 = geo_normal(px, p, size, n);
+                    color = float3(shadow_soft(l, p, ng2, 0.5), shadow_hard(l, p), float(sun_cascade(p) + 1) * 0.25);
+                }
+            } else if (mode == 6u) {
+                int ci = sun_cascade(p);
+                float3 cc = float3(0.3);
+                if (ci == 0) { cc = float3(1.0, 0.2, 0.2); }
+                if (ci == 1) { cc = float3(0.2, 1.0, 0.2); }
+                if (ci == 2) { cc = float3(0.2, 0.2, 1.0); }
+                if (ci == 3) { cc = float3(1.0, 1.0, 0.2); }
+                color = cc * (0.3 + 0.7 * direct.y / max(direct.y + 0.5, 0.01));
+            } else {
+                color = indirect;
+            }
+        }
+    }
+    if ((frame.counts.w & 1u) != 0u) {
+        float w = depth_slice(lin) - 0.5 / float(dims3(vol_integrated).z);
+        float4 fv = vol_integrated.SampleLevel(samp_clamp, float3(uv, clamp(w, 0.0, 1.0)), 0.0);
+        color = color * fv.a + fv.rgb;
+        if (frame.params.z > 0.0) {
+            float2 sts = 1.0 / float2(dims2(scatter_in));
+            float3 sc = float3(0.0);
+            float gk[5] = { 1.0, 4.0, 6.0, 4.0, 1.0 };
+            for (int sy = -2; sy <= 2; sy++) {
+                for (int sx = -2; sx <= 2; sx++) {
+                    float sw = gk[sx + 2] * gk[sy + 2];
+                    sc += scatter_in.SampleLevel(samp_clamp, uv + float2(float(sx), float(sy)) * sts, 0.0).rgb * sw;
+                }
+            }
+            color += sc / 256.0;
+        }
+    }
+    hdr_out[px] = float4(color, 1.0);
+}
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void scatter(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV_GroupID) {
+    uint hw, hh;
+    scatter_out.GetDimensions(hw, hh);
+    uint2 hs = uint2(hw, hh);
+    uint2 size = uint2(frame.screen.xy);
+    if (li == 0u) {
+        tile_max = 0u;
+        tile_count = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    bool inside = id.x < hs.x && id.y < hs.y;
+    int2 fp = int2(min(id.xy * 2u + 1u, size - 1u));
+    float d = gb_depth.Load(int3(fp, 0));
+    float lin = 1e9;
+    if (d > 0.0) {
+        lin = frame.shadow_params.w / d;
+    }
+    InterlockedMax(tile_max, asuint(min(lin, 1e8)));
+    GroupMemoryBarrierWithGroupSync();
+    float zmax = asfloat(tile_max);
+    float2 t0 = float2(wg.xy * 32u) * frame.screen.zw * 2.0 - 1.0;
+    float2 t1 = float2(wg.xy * 32u + 32u) * frame.screen.zw * 2.0 - 1.0;
+    uint nl = frame.counts.x;
+    for (uint i = li; i < nl; i += 256u) {
+        Light l = lights[i];
+        if (l.kind != KIND_SUN && l.shadow >= 0 && light_in_tile(l, t0, t1, zmax)) {
+            uint k;
+            InterlockedAdd(tile_count, 1u, k);
+            if (k < 1024u) {
+                tile_lights[k] = i;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint tn = min(tile_count, 1024u);
+    if (!inside) {
+        return;
+    }
+    float2 uv = (float2(fp) + 0.5) * frame.screen.zw;
+    float2 ndc = uv * 2.0 - 1.0;
+    float4 pn0 = mul(frame.inv_view_proj, float4(ndc, 1.0, 1.0));
+    float3 ray = normalize(pn0.xyz / pn0.w - frame.cam_pos.xyz);
+    float tmax = 4000.0;
+    if (d > 0.0) {
+        uint flags = uint(gb_normal.Load(int3(fp, 0)).w + 0.5);
+        if ((flags & 8u) == 0u) {
+            float4 wp = mul(frame.inv_view_proj, float4(ndc, d, 1.0));
+            tmax = length(wp.xyz / wp.w - frame.cam_pos.xyz);
+        }
+    }
+    float sn = ign(float2(id.xy) + float2(17.0, 59.0));
+    float3 sum = float3(0.0);
+    for (uint j = 0u; j < tn; j++) {
+        sum += scatter_light(lights[tile_lights[j]], frame.cam_pos.xyz, ray, tmax, sn);
+    }
+    scatter_out[id.xy] = float4(sum, 1.0);
+}
