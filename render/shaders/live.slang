@@ -494,12 +494,12 @@ void relight(uint3 id : SV_DispatchThreadID) {
         for (uint k = 0u; k < nch; k++) {
             Light cur = lights[changed_light(k)];
             Light old = lights[lpc.tier + k];
-            if (lum(unshadowed(cur, lx.pos, n)) > 1e-3 || lum(unshadowed(old, lx.pos, n)) > 1e-3) {
+            if (lum(unshadowed(cur, lx.pos, n)) > 5e-3 || lum(unshadowed(old, lx.pos, n)) > 5e-3) {
                 sig = true;
             }
         }
         if (sig) {
-            dl.a = 0.0;
+            dl.a = min(dl.a, 2.0);
         } else {
             if (any(dl.rgb != float3(0.0))) {
                 float4 r = lrest_out[px];

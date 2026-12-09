@@ -2090,8 +2090,9 @@ impl Renderer {
             if self.luxel_count > 0 && self.relight && (p.mode >= 8 || (p.gi && p.mode == 2)) {
                 let lc = self.luxel_count as u64;
                 if self.delta_restart {
-                    self.direct_left = (LIVE_TARGET as u64 * lc.div_ceil(self.live_budget as u64)) as u32 + 2;
+                    self.direct_left = LIVE_TARGET + 2;
                 }
+                let _ = lc;
                 if self.direct_left > 0 {
                     let cap = self.light_buf.size as usize / std::mem::size_of::<GpuLight>();
                     let base = cap - DELTA_SLOTS;
@@ -2108,7 +2109,7 @@ impl Renderer {
                     pc[1] = gx * 64;
                     pc[2] = self.frame_index as u32;
                     pc[3] = self.live_chg.len() as u32 | if self.delta_restart { 0x400 } else { 0 };
-                    pc[4] = self.live_budget;
+                    pc[4] = u32::MAX;
                     pc[5] = base as u32;
                     pc[6] = LIVE_TARGET;
                     for (k, c) in self.live_chg.iter().enumerate() {
