@@ -239,6 +239,9 @@ pub struct Renderer {
     lstate: Image,
     lmask: Image,
     lrest: Image,
+    ldelta: Image,
+    relight: bool,
+    p_relight: vk::Pipeline,
     budget_buf: Buffer,
     live_snap: Vec<[f32; 18]>,
     skyvis: Image,
@@ -796,6 +799,7 @@ impl Renderer {
             T::STORAGE_BUFFER,
             T::STORAGE_BUFFER,
             T::STORAGE_BUFFER,
+            T::STORAGE_IMAGE,
         ];
         let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let (set_layouts, layout, pool, sets0, set1) = unsafe {
@@ -945,6 +949,7 @@ impl Renderer {
         let p_bounce = compute_pipeline(&ctx, layout, m_live, c"bounce")?;
         let p_skybake = compute_pipeline(&ctx, layout, m_live, c"skybake")?;
         let p_delta = compute_pipeline(&ctx, layout, m_live, c"delta")?;
+        let p_relight = compute_pipeline(&ctx, layout, m_live, c"relight")?;
         unsafe { ctx.device.destroy_shader_module(m_live, None) };
         let occ: Vec<u32> = world
             .draws
@@ -1025,6 +1030,7 @@ impl Renderer {
         let lstate = ctx.image(&ImageDesc::d2(vk::Format::R32G32_UINT, world.live_size.0, world.live_size.1, lusage), "live state")?;
         let lmask = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "live mask")?;
         let lrest = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "live rest")?;
+        let ldelta = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "live delta")?;
         let skyvis = ctx.image(&ImageDesc::d2(vk::Format::R32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "sky vis")?;
         let budget_buf = ctx.buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuOnly, "live budget")?;
         let seeded = luxel_count > 0 && std::env::var("SRCRENDER_LIVE_COLD").is_err();
@@ -1041,6 +1047,8 @@ impl Renderer {
             ctx.device.cmd_clear_color_image(cmd, skyvis.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [1.0; 4] }, &whole);
             ctx.img_barrier(cmd, &lmask, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
             ctx.device.cmd_clear_color_image(cmd, lmask.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, if seeded { DELTA_GOAL as f32 } else { 0.0 }] }, &whole);
+            ctx.img_barrier(cmd, &ldelta, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+            ctx.device.cmd_clear_color_image(cmd, ldelta.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, LIVE_TARGET as f32] }, &whole);
             ctx.img_barrier(cmd, &lrest, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
             ctx.device.cmd_clear_color_image(cmd, lrest.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, rest_init] }, &whole);
             ctx.img_barrier(cmd, &live2, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
@@ -1159,6 +1167,7 @@ impl Renderer {
             lstate,
             lmask,
             lrest,
+            ldelta,
             budget_buf,
             live_snap: if seeded { world.lights.iter().map(live_key).collect() } else { Vec::new() },
             skyvis,
@@ -1174,6 +1183,8 @@ impl Renderer {
             live_seeded: seeded,
             live_local: false,
             need_bake: std::env::var("SRCRENDER_NO_BAKE").is_err(),
+            relight: false,
+            p_relight,
             live_delta: seeded,
             live_orig: if seeded { world.lights.clone() } else { Vec::new() },
             live_chg: Vec::new(),
@@ -1358,6 +1369,7 @@ impl Renderer {
                 (39, vk::DescriptorType::SAMPLED_IMAGE, img(self.lrest.view, g)),
                 (41, vk::DescriptorType::STORAGE_IMAGE, img(self.skyvis.view, g)),
                 (42, vk::DescriptorType::SAMPLED_IMAGE, img(self.skyvis.view, g)),
+                (50, vk::DescriptorType::STORAGE_IMAGE, img(self.ldelta.view, g)),
             ];
             let buf_infos = [
                 (0, vk::DescriptorType::UNIFORM_BUFFER, self.frame_buf.buf),
@@ -1687,6 +1699,10 @@ impl Renderer {
             self.direct_left = 0;
             self.bounce_left = 0;
             self.tier_frames = u32::MAX / 2;
+            self.relight = true;
+            self.live_orig = self.lights.clone();
+            self.live_chg.clear();
+            self.delta_restart = false;
         }
 
         let cmd = self.cmd;
@@ -1834,7 +1850,32 @@ impl Renderer {
                 self.live_delta = false;
                 self.live_global = true;
             }
-            if self.luxel_count > 0 && self.live_delta {
+            if self.luxel_count > 0 && self.relight {
+                let keys: Vec<[f32; 18]> = self.lights.iter().map(live_key).collect();
+                let mut fallback = keys.len() < self.live_orig.len() || self.live_global;
+                let mut chg: Vec<(usize, [f32; 18])> = Vec::new();
+                for (i, k) in keys.iter().enumerate() {
+                    let o = self.live_orig.get(i).map(live_key);
+                    if o != Some(*k) {
+                        if k[16] == 2.0 || o.is_some_and(|o| o[16] == 2.0) {
+                            fallback = true;
+                        }
+                        chg.push((i, *k));
+                    }
+                }
+                if chg.len() > DELTA_SLOTS {
+                    fallback = true;
+                }
+                if fallback {
+                    self.relight = false;
+                    self.need_bake = true;
+                    self.live_global = false;
+                } else if chg != self.live_chg {
+                    self.live_chg = chg;
+                    self.delta_restart = true;
+                }
+                self.live_snap = keys;
+            } else if self.luxel_count > 0 && self.live_delta {
                 let keys: Vec<[f32; 18]> = self.lights.iter().map(live_key).collect();
                 let mut fallback = keys.len() < self.live_orig.len();
                 let mut chg: Vec<(usize, [f32; 18])> = Vec::new();
@@ -1899,7 +1940,44 @@ impl Renderer {
             if self.live_global {
                 self.live_delta = false;
             }
-            if self.luxel_count > 0 && self.live_delta && p.gi && p.mode == 2 {
+            if self.luxel_count > 0 && self.relight && (p.mode >= 8 || (p.gi && p.mode == 2)) {
+                let lc = self.luxel_count as u64;
+                if self.delta_restart {
+                    self.direct_left = (LIVE_TARGET as u64 * lc.div_ceil(self.live_budget as u64)) as u32 + 2;
+                }
+                if self.direct_left > 0 {
+                    let cap = self.light_buf.size as usize / std::mem::size_of::<GpuLight>();
+                    let base = cap - DELTA_SLOTS;
+                    let zero = crate::world::Light { color: Vec3::ZERO, ..self.lights[self.live_chg.first().map_or(0, |c| c.0)].clone() };
+                    let olds: Vec<GpuLight> = self.live_chg.iter().map(|&(i, _)| gpu_light_plain(self.live_orig.get(i).unwrap_or(&zero))).collect();
+                    if !olds.is_empty() {
+                        self.light_buf.write(base * std::mem::size_of::<GpuLight>(), &olds);
+                    }
+                    let groups = self.luxel_count.div_ceil(64);
+                    let gx = groups.min(65535);
+                    let gy = groups.div_ceil(gx);
+                    let mut pc = [0u32; 32];
+                    pc[0] = self.luxel_count;
+                    pc[1] = gx * 64;
+                    pc[2] = self.frame_index as u32;
+                    pc[3] = self.live_chg.len() as u32 | if self.delta_restart { 0x400 } else { 0 };
+                    pc[4] = self.live_budget;
+                    pc[5] = base as u32;
+                    pc[6] = LIVE_TARGET;
+                    for (k, c) in self.live_chg.iter().enumerate() {
+                        pc[8 + k] = c.0 as u32;
+                    }
+                    let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
+                    d.cmd_fill_buffer(cmd, self.budget_buf.buf, 0, 16, 0);
+                    ctx.memory_barrier(cmd);
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_relight);
+                    d.cmd_push_constants(cmd, self.layout, stages, 0, bytemuck::cast_slice(&pc));
+                    d.cmd_dispatch(cmd, gx, gy, 1);
+                    ctx.memory_barrier(cmd);
+                    self.direct_left -= 1;
+                }
+                self.delta_restart = false;
+            } else if self.luxel_count > 0 && self.live_delta && p.gi && p.mode == 2 {
                 let lc = self.luxel_count as u64;
                 if self.delta_restart {
                     self.direct_left = (DELTA_GOAL as u64 * lc.div_ceil(self.live_budget as u64)) as u32 + 2;
@@ -2391,7 +2469,7 @@ impl Renderer {
         unsafe {
             let d = &ctx.device;
             let _ = d.device_wait_idle();
-            for p in [self.p_atrous, self.p_composite, self.p_shadow, self.p_shadow_alpha, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap, self.p_skybake, self.p_delta] {
+            for p in [self.p_atrous, self.p_composite, self.p_shadow, self.p_shadow_alpha, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap, self.p_skybake, self.p_delta, self.p_relight] {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
@@ -2423,6 +2501,7 @@ impl Renderer {
         ctx.destroy_image(self.lstate);
         ctx.destroy_image(self.lmask);
         ctx.destroy_image(self.lrest);
+        ctx.destroy_image(self.ldelta);
         ctx.destroy_image(self.skyvis);
         let [r0, r1] = self.res;
         let [d0, d1, d2, d3, d4] = self.den;

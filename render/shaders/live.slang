@@ -472,3 +472,96 @@ void delta(uint3 id : SV_DispatchThreadID) {
     live_out[px] = float4(lv.rgb + nm - mk.rgb, lv.a);
     lmask_out[px] = float4(nm, mk.a + 1.0);
 }
+
+[[vk::binding(50, 0)]] [[vk::image_format("rgba32f")]] RWTexture2D<float4> ldelta_out;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void relight(uint3 id : SV_DispatchThreadID) {
+    uint idx = id.x + id.y * lpc.stride;
+    if (idx >= lpc.count) {
+        return;
+    }
+    Luxel lx = luxels[idx];
+    int2 px = int2(int(lx.xy & 0xffffu), int(lx.xy >> 16u));
+    float3 n = lx.n;
+    uint nch = min(lpc.nsph & 0xffu, 24u);
+    bool restart = (lpc.nsph & 0x400u) != 0u;
+    float4 dl = ldelta_out[px];
+    uint2 st = lstate_out[px];
+    if (restart) {
+        bool sig = false;
+        for (uint k = 0u; k < nch; k++) {
+            Light cur = lights[changed_light(k)];
+            Light old = lights[lpc.tier + k];
+            if (lum(unshadowed(cur, lx.pos, n)) > 1e-3 || lum(unshadowed(old, lx.pos, n)) > 1e-3) {
+                sig = true;
+            }
+        }
+        if (sig) {
+            dl.a = 0.0;
+        } else {
+            if (any(dl.rgb != float3(0.0))) {
+                float4 r = lrest_out[px];
+                lrest_out[px] = float4(r.rgb - dl.rgb, r.a);
+            }
+            dl = float4(0.0, 0.0, 0.0, float(lpc.goal));
+        }
+        ldelta_out[px] = dl;
+    }
+    if (dl.a >= float(lpc.goal)) {
+        return;
+    }
+    uint prev_budget;
+    InterlockedAdd(budget_ctr[0], 1u, prev_budget);
+    if (prev_budget >= lpc.budget) {
+        return;
+    }
+    uint seed = hash(idx * 9781u + lpc.seed * 6151u + 23u);
+    float3x3 tb = basis_of(n);
+    float jx = (rnd(seed) - 0.5) * lx.pad;
+    float jy = (rnd(seed) - 0.5) * lx.pad;
+    float3 p = lx.pos + tb[0] * jx + tb[1] * jy;
+    float3 ro = snap(p, n, lx.pos);
+    float w = 1.0 / (dl.a + 1.0);
+    float4 mk = lmask_out[px];
+    float3 d = float3(0.0);
+    for (uint k = 0u; k < nch; k++) {
+        uint li = changed_light(k);
+        Light cur = lights[li];
+        uint slot = 4u;
+        for (uint j = 0u; j < 4u; j++) {
+            if (slot_of(st, j) == li) {
+                slot = j;
+            }
+        }
+        if (slot < 4u) {
+            mk[slot] = lerp(mk[slot], light_vis(cur, ro, n, seed), w);
+            continue;
+        }
+        Light old = lights[lpc.tier + k];
+        float3 uc = unshadowed(cur, p, n);
+        if (lum(uc) > 0.0) {
+            d += uc * light_vis(cur, ro, n, seed);
+        }
+        float3 uo = unshadowed(old, p, n);
+        if (lum(uo) > 0.0) {
+            d -= uo * light_vis(old, ro, n, seed);
+        }
+    }
+    float3 nm = lerp(dl.rgb, d, w);
+    float4 r = lrest_out[px];
+    float3 rest = r.rgb + nm - dl.rgb;
+    lrest_out[px] = float4(rest, r.a);
+    ldelta_out[px] = float4(nm, dl.a + 1.0);
+    lmask_out[px] = mk;
+    float3 tot = rest;
+    uint nl = frame.counts.x;
+    for (uint j = 0u; j < 4u; j++) {
+        uint lj = slot_of(st, j);
+        if (lj < nl) {
+            tot += unshadowed(lights[lj], lx.pos, n) * mk[j];
+        }
+    }
+    live_out[px] = float4(max(tot, float3(0.0)), 1.0);
+}
