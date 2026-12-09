@@ -294,6 +294,7 @@ float shadow_cube_soft(Light l, float3 p, float3 n, float noise) {
     float3 ad = abs(d);
     float ma = max(ad.x, max(ad.y, ad.z));
     float rf = cube_ref(l, d);
+    float dlen = length(d);
     float3 dir = d / ma;
     float2x3 bs = basis(normalize(d));
     float ls = frame.shadow_params.x;
@@ -305,7 +306,7 @@ float shadow_cube_soft(Light l, float3 p, float3 n, float noise) {
         float2 o = rot2(POISSON[i], noise * 6.2831853) * search;
         float3 sd = dir + bs[0] * o.x + bs[1] * o.y;
         float bd = shadow_cube.SampleLevel(samp_point, float4(sd, layer), 0.0);
-        if (bd < rf) {
+        if (bd < cube_ref(l, normalize(sd) * dlen)) {
             zb_sum += cube_linear(l, bd);
             blockers += 1.0;
         }
@@ -321,7 +322,7 @@ float shadow_cube_soft(Light l, float3 p, float3 n, float noise) {
     for (int i = 0; i < taps; i++) {
         float2 o = vogel(i, taps, noise * 6.2831853) * radius;
         float3 sd = dir + bs[0] * o.x + bs[1] * o.y;
-        sum += shadow_cube.SampleCmpLevelZero(samp_cmp, float4(sd, layer), rf);
+        sum += shadow_cube.SampleCmpLevelZero(samp_cmp, float4(sd, layer), cube_ref(l, normalize(sd) * dlen));
     }
     return sum / float(taps);
 }

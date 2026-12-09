@@ -242,6 +242,8 @@ pub struct Renderer {
     ldelta: Image,
     relight: bool,
     luxel_xy: Vec<u32>,
+    shadow_pos: Vec<Vec3>,
+    shadow_rot: usize,
     bake_base: u64,
     bake_lights: Vec<crate::world::Light>,
     p_relight: vk::Pipeline,
@@ -1189,6 +1191,8 @@ impl Renderer {
             relight: false,
             p_relight,
             luxel_xy: world.luxels.iter().map(|l| l.xy).collect(),
+            shadow_pos: Vec::new(),
+            shadow_rot: 0,
             bake_lights: world.lights.clone(),
             bake_base: {
                 let mut h = crate::bakecache::Hasher::new();
@@ -1650,7 +1654,17 @@ impl Renderer {
         let mut sun_dir = Vec3::NEG_Z;
         let mut shadow_budget = 12u32;
         let mut deferred: Vec<usize> = Vec::new();
-        for (i, l) in self.lights.iter().enumerate() {
+        if self.shadow_pos.len() != self.lights.len() {
+            self.shadow_pos = self.lights.iter().map(|l| l.pos).collect();
+        }
+        let urgent: Vec<bool> = self.lights.iter().zip(&self.shadow_pos).map(|(l, q)| l.pos != *q).collect();
+        let nl = self.lights.len().max(1);
+        let rot = self.shadow_rot % nl;
+        self.shadow_rot = self.shadow_rot.wrapping_add(7);
+        let order: Vec<usize> = (0..self.lights.len()).map(|k| (k + rot) % nl).collect();
+        let mut gpu_slots: Vec<Option<GpuLight>> = vec![None; self.lights.len()];
+        for &i in &order {
+            let l = &self.lights[i];
             let near = 2.0f32;
             let far = l.range.max(8.0);
             let (shadow, kind) = match (self.slots[i], l.kind) {
@@ -1659,8 +1673,8 @@ impl Renderer {
                     let m = Self::spot_matrix(l);
                     layer_mats[k as usize] = m;
                     if self.dirty[i] {
-                        if shadow_budget > 0 {
-                            shadow_budget -= 1;
+                        if shadow_budget > 0 || urgent[i] {
+                            shadow_budget = shadow_budget.saturating_sub(1);
                             passes.push((self.shadow2d_views[k as usize], self.shadow2d.image, k, m, SHADOW_RES, false));
                         } else {
                             deferred.push(i);
@@ -1669,10 +1683,10 @@ impl Renderer {
                     (k as i32, l.kind)
                 }
                 (Slot::Cube(k), _) => {
-                    if self.dirty[i] && shadow_budget == 0 {
+                    if self.dirty[i] && shadow_budget == 0 && !urgent[i] {
                         deferred.push(i);
                     } else if self.dirty[i] {
-                        shadow_budget -= 1;
+                        shadow_budget = shadow_budget.saturating_sub(1);
                         for (f, m) in Self::cube_faces(l.pos, near, far).iter().enumerate() {
                             let layer = k * 6 + f as u32;
                             passes.push((self.cube_views[layer as usize], self.cube.image, layer, *m, self.cube.extent.width, true));
@@ -1692,7 +1706,7 @@ impl Renderer {
                     (base as i32, l.kind)
                 }
             };
-            gpu_lights.push(GpuLight {
+            gpu_slots[i] = Some(GpuLight {
                 pos: l.pos.into(),
                 kind: match kind {
                     LightKind::Point => 0,
@@ -1721,6 +1735,12 @@ impl Renderer {
         self.sky_dirty = false;
         for dflag in self.dirty.iter_mut() {
             *dflag = false;
+        }
+        gpu_lights.extend(gpu_slots.into_iter().flatten());
+        for (i, l) in self.lights.iter().enumerate() {
+            if !deferred.contains(&i) {
+                self.shadow_pos[i] = l.pos;
+            }
         }
         for i in deferred {
             self.dirty[i] = true;
