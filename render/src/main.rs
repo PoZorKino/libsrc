@@ -305,6 +305,24 @@ fn run_shot(a: &Args) -> Result<()> {
             best = best.max(glam::Vec2::new(ph.player.vel.x, ph.player.vel.y).length());
         }
         eprintln!("strafe bhop top speed {:.1}", best);
+        run(&mut ph, 60, &mut |_, _| {});
+        let pk0 = ph.player.feet().z;
+        let pk = run(&mut ph, 90, &mut |k, i| {
+            i.fwd = 1.0;
+            i.jump = k > 20 && k < 24;
+        });
+        eprintln!("jump while walking height {:.2}", pk - pk0);
+        for (name, n, cr) in [("walk+crouch held", 40, true), ("released", 40, false)] {
+            run(&mut ph, n, &mut |_, i| {
+                i.fwd = 1.0;
+                i.crouch = cr;
+            });
+            eprintln!("{}: crouched {} view {:.1} ground {}", name, ph.player.crouched, ph.player.eye().z - ph.player.feet().z, ph.player.on_ground);
+        }
+        for (name, n, cr) in [("still crouch held", 40, true), ("released", 40, false)] {
+            run(&mut ph, n, &mut |_, i| i.crouch = cr);
+            eprintln!("{}: crouched {} view {:.1} ground {}", name, ph.player.crouched, ph.player.eye().z - ph.player.feet().z, ph.player.on_ground);
+        }
         return Ok(());
     }
     if let Ok(t) = std::env::var("SRCRENDER_PHYSTEST") {

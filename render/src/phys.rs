@@ -183,6 +183,7 @@ pub struct Physics {
     hold_dist: f32,
     acc: f32,
     touched: Vec<ColliderHandle>,
+    pub autohop: bool,
 }
 
 fn angle_vectors(yaw: f32, pitch: f32) -> (Vec3, Vec3) {
@@ -241,7 +242,7 @@ impl Physics {
         }
         eprintln!("physics: {} hulls, {} disp tris, {} objects", nh, world.col_tris.len(), objs.len());
         let feet = world.spawn.0 - Vec3::new(0.0, 0.0, VIEW_STAND);
-        Physics { pw, objs, player: Player::new(feet + Vec3::Z), held: None, hold_dist: 60.0, acc: 0.0, touched: Vec::new() }
+        Physics { pw, objs, player: Player::new(feet + Vec3::Z), held: None, hold_dist: 60.0, acc: 0.0, touched: Vec::new(), autohop: true }
     }
 
     pub fn teleport(&mut self, eye: Vec3) {
@@ -264,7 +265,11 @@ impl Physics {
         let off = Vec3::Z * (h * 0.5);
         let qp = self.pw.query_pipeline_with_filter(self.player_filter());
         let pose = Pose::from_translation(rv(start + off));
-        let startsolid = qp.intersect_shape(pose, &shape).next().is_some();
+        let startsolid = qp.intersect_shape(pose, &shape).any(|(_, c)| match rapier3d::parry::query::contact(&pose, &shape, c.position(), c.shape(), 0.0) {
+            Ok(Some(k)) => k.dist < -0.01,
+            Ok(None) => false,
+            Err(_) => true,
+        });
         let d = end - start;
         let len = d.length();
         if len < 1e-6 {
@@ -275,11 +280,13 @@ impl Physics {
             None => Tr { frac: 1.0, end, n: Vec3::ZERO, startsolid, allsolid: false, hit: None },
             Some((ch, hit)) => {
                 let toi = hit.time_of_impact;
-                let frac = (toi - DIST_EPSILON / len).clamp(0.0, 1.0);
                 let mut n = gv(hit.normal1).normalize_or_zero();
                 if n.dot(d) > 0.0 {
                     n = -n;
                 }
+                let into = (-d.dot(n)).max(1e-6);
+                let back = (DIST_EPSILON / into).min(toi);
+                let frac = (toi - back).clamp(0.0, 1.0);
                 Tr { frac, end: start + d * frac, n, startsolid, allsolid: startsolid && toi <= 0.0, hit: Some(ch) }
             }
         }
@@ -607,7 +614,7 @@ impl Physics {
             self.player.old_jump = true;
             return;
         }
-        if self.player.old_jump {
+        if self.player.old_jump && !self.autohop {
             return;
         }
         self.player.on_ground = false;
