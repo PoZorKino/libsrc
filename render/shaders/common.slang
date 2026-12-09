@@ -346,12 +346,16 @@ float shadow_sun_cascade(Light l, float3 p, float3 n, float noise, int ci) {
     }
     float dist = (c.z - db_sum / blockers) * range;
     float radius = clamp(dist * ang * uv_per_world, 1.0 / res, 48.0 / res);
+    int taps = clamp(int(radius * res), 12, 32);
     float sum = 0.0;
-    for (int i = 0; i < 12; i++) {
-        float2 o = rot2(POISSON[i], noise * 6.2831853 + 1.7) * radius;
+    float rot = noise * 6.2831853;
+    for (int i = 0; i < taps; i++) {
+        float r = sqrt((float(i) + 0.5) / float(taps));
+        float a = float(i) * 2.39996323 + rot;
+        float2 o = float2(cos(a), sin(a)) * (r * radius);
         sum += shadow_2d.SampleCmpLevelZero(samp_cmp, float3(uv + o, float(layer)), c.z);
     }
-    return sum / 12.0;
+    return sum / float(taps);
 }
 
 float shadow_sun_soft(Light l, float3 p, float3 n, float noise) {

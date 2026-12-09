@@ -54,10 +54,16 @@ def heat(d, path):
     Image.fromarray(m).save(path)
 
 
+def warmup(dest):
+    render((CASES[0][0] + "_warmup", CASES[0][1], ["--frames", "30"]), dest)
+    (dest / f"{CASES[0][0]}_warmup.png").unlink()
+
+
 def make_ref():
     REF.mkdir(parents=True, exist_ok=True)
     tmp = REF / "again"
     tmp.mkdir(exist_ok=True)
+    warmup(tmp)
     meta = {}
     for case in CASES:
         name = case[0]
@@ -76,6 +82,7 @@ def make_ref():
 def check(only):
     meta = json.loads((REF / "meta.json").read_text())
     OUT.mkdir(parents=True, exist_ok=True)
+    warmup(OUT)
     fails = 0
     rows = []
     for case in CASES:
