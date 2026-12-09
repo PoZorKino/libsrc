@@ -305,7 +305,7 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
             if ((mode != 0u && mode != 3u && mode < 8u) || mode == 12u) {
                 float noise = ign(float2(id.xy));
                 float3 ng = geo_normal(px, p, size, n);
-                bool ris = frame.extra.z != 0u && tn > 64u;
+                bool ris = frame.extra.z != 0u && tn > 64u && mode == 2u;
                 for (uint j = 0u; j < tn; j++) {
                     Light l = lights[tile_lights[j]];
                     if (ris && l.kind != KIND_SUN) {
