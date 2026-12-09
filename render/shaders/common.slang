@@ -225,6 +225,12 @@ float4 xform(float4x4 m, float4 v) {
     return mul(m, v);
 }
 
+float2 vogel(int i, int n, float rot) {
+    float r = sqrt((float(i) + 0.5) / float(n));
+    float a = float(i) * 2.39996323 + rot;
+    return float2(cos(a), sin(a)) * r;
+}
+
 float shadow_spot_soft(Light l, float3 p, float3 n, float noise) {
     int layer = l.shadow;
     float4x4 m = shadow_mats[layer];
@@ -265,12 +271,13 @@ float shadow_spot_soft(Light l, float3 p, float3 n, float noise) {
     float zb = zb_sum / blockers;
     float pen_world = ls * max(zr - zb, 0.0) / max(zb, 1.0);
     float radius = clamp(pen_world * uv_per_world, 1.0 / res, 0.03);
+    int taps = clamp(int(radius * res), 12, 32);
     float sum = 0.0;
-    for (int i = 0; i < 12; i++) {
-        float2 o = rot2(POISSON[i], noise * 6.2831853 + 1.7) * radius;
+    for (int i = 0; i < taps; i++) {
+        float2 o = vogel(i, taps, noise * 6.2831853) * radius;
         sum += shadow_2d.SampleCmpLevelZero(samp_cmp, float3(uv + o, float(layer)), ndc.z);
     }
-    return sum / 12.0;
+    return sum / float(taps);
 }
 
 float shadow_cube_soft(Light l, float3 p, float3 n, float noise) {
@@ -305,13 +312,14 @@ float shadow_cube_soft(Light l, float3 p, float3 n, float noise) {
     float zb = zb_sum / blockers;
     float pen = ls * max(ma - zb, 0.0) / (max(zb, 1.0) * ma);
     float radius = clamp(pen, 1.5 / res, 0.08);
+    int taps = clamp(int(radius * res * 0.5), 12, 32);
     float sum = 0.0;
-    for (int i = 0; i < 12; i++) {
-        float2 o = rot2(POISSON[i], noise * 6.2831853 + 1.7) * radius;
+    for (int i = 0; i < taps; i++) {
+        float2 o = vogel(i, taps, noise * 6.2831853) * radius;
         float3 sd = dir + bs[0] * o.x + bs[1] * o.y;
         sum += shadow_cube.SampleCmpLevelZero(samp_cmp, float4(sd, layer), rf);
     }
-    return sum / 12.0;
+    return sum / float(taps);
 }
 
 float shadow_sun_cascade(Light l, float3 p, float3 n, float noise, int ci) {
