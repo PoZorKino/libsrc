@@ -238,7 +238,9 @@ float shadow_spot_soft(Light l, float3 p, float3 n, float noise) {
     float res = shadow_2d_res();
     float4 c0 = xform(m, float4(p, 1.0));
     float texel_world = 2.0 * max(c0.w, 1.0) / (m11 * res);
-    float3 pb = p + n * texel_world * 1.5;
+    float cosl = max(dot(n, normalize(l.pos - p)), 0.1);
+    float slope = min(sqrt(max(1.0 - cosl * cosl, 0.0)) / cosl, 8.0);
+    float3 pb = p + n * texel_world * (1.5 + slope);
     float4 c = xform(m, float4(pb, 1.0));
     if (c.w <= 0.0) {
         return 1.0;
@@ -285,7 +287,9 @@ float shadow_cube_soft(Light l, float3 p, float3 n, float noise) {
     float3 d0 = p - l.pos;
     float3 ad0 = abs(d0);
     float ma0 = max(ad0.x, max(ad0.y, ad0.z));
-    float3 pb = p + n * (2.0 * ma0 / res) * 1.5;
+    float cosl = max(dot(n, normalize(l.pos - p)), 0.1);
+    float slope = min(sqrt(max(1.0 - cosl * cosl, 0.0)) / cosl, 8.0);
+    float3 pb = p + n * (2.0 * ma0 / res) * (1.5 + slope);
     float3 d = pb - l.pos;
     float3 ad = abs(d);
     float ma = max(ad.x, max(ad.y, ad.z));
