@@ -116,7 +116,7 @@ pub struct Params {
 impl Default for Params {
     fn default() -> Self {
         Params {
-            mode: 2,
+            mode: 8,
             exposure: 1.0,
             indirect_scale: 1.0,
             fog: false,

@@ -34,14 +34,14 @@ pub fn all_maps(game: &std::path::Path) -> Vec<String> {
 }
 
 const MODES: [(&str, u32); 8] = [
+    ("srcrender bake", 8),
+    ("srcrender bake, direct only", 9),
     ("baked (gmod)", 0),
     ("dynamic + ambient", 1),
     ("dynamic + bounce", 2),
     ("lightmap only", 3),
     ("direct only", 4),
     ("bounce only", 5),
-    ("live vrad", 8),
-    ("live vrad direct only", 9),
 ];
 
 pub struct App {
@@ -281,14 +281,14 @@ impl App {
         match k {
             KeyCode::F1 => self.show_ui = !self.show_ui,
             KeyCode::F12 => self.shot_request = true,
-            KeyCode::Digit1 => self.params.mode = 0,
-            KeyCode::Digit2 => self.params.mode = 1,
-            KeyCode::Digit3 => self.params.mode = 2,
-            KeyCode::Digit4 => self.params.mode = 3,
-            KeyCode::Digit5 => self.params.mode = 4,
-            KeyCode::Digit6 => self.params.mode = 5,
-            KeyCode::Digit7 => self.params.mode = 8,
-            KeyCode::Digit8 => self.params.mode = 9,
+            KeyCode::Digit1 => self.params.mode = MODES[0].1,
+            KeyCode::Digit2 => self.params.mode = MODES[1].1,
+            KeyCode::Digit3 => self.params.mode = MODES[2].1,
+            KeyCode::Digit4 => self.params.mode = MODES[3].1,
+            KeyCode::Digit5 => self.params.mode = MODES[4].1,
+            KeyCode::Digit6 => self.params.mode = MODES[5].1,
+            KeyCode::Digit7 => self.params.mode = MODES[6].1,
+            KeyCode::Digit8 => self.params.mode = MODES[7].1,
             KeyCode::KeyF => self.params.fog = !self.params.fog,
             KeyCode::KeyT => self.params.shadows = !self.params.shadows,
             KeyCode::KeyY => self.params.aces = !self.params.aces,

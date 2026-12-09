@@ -16,15 +16,15 @@ FRAMES = "300"
 
 CASES = [
     ("construct", "gm_construct", []),
-    ("construct_gi", "gm_construct", ["--gi"]),
-    ("citygateway_exact", "gm_citygateway", ["--exact-lights"]),
     ("citygateway", "gm_citygateway", []),
-    ("citygateway_gi", "gm_citygateway", ["--gi"]),
     ("prewar_dock", "gm_prewar_dock", []),
-    ("prewar_dock_gi", "gm_prewar_dock", ["--gi"]),
+    ("citygateway_moved", "gm_citygateway", ["--move-light", "3,700,-250,-560", "--move-light", "5,5000,5000,-704"]),
+    ("construct_dynamic", "gm_construct", ["--mode", "2"]),
+    ("citygateway_exact", "gm_citygateway", ["--mode", "2", "--exact-lights"]),
+    ("citygateway_gi", "gm_citygateway", ["--mode", "2", "--gi"]),
 ]
 
-GI_PAIRS = [("construct_gi", "construct"), ("citygateway_gi", "citygateway"), ("prewar_dock_gi", "prewar_dock")]
+GI_PAIRS = []
 
 
 def render(case, dest):
