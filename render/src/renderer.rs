@@ -267,6 +267,9 @@ pub struct Renderer {
     scene_radius: f32,
     frame_index: u64,
     res: [Buffer; 2],
+    den: [Buffer; 5],
+    p_atrous: vk::Pipeline,
+    p_composite: vk::Pipeline,
     prev_view_proj: Mat4,
     pub last_layer_mats: Vec<Mat4>,
     sky_base: u32,
@@ -291,6 +294,7 @@ fn spv(name: &str) -> &'static [u8] {
         "shadow" => include_bytes!(concat!(env!("OUT_DIR"), "/shadow.spv")),
         "volume" => include_bytes!(concat!(env!("OUT_DIR"), "/volume.spv")),
         "lighting" => include_bytes!(concat!(env!("OUT_DIR"), "/lighting.spv")),
+        "denoise" => include_bytes!(concat!(env!("OUT_DIR"), "/denoise.spv")),
         "tonemap" => include_bytes!(concat!(env!("OUT_DIR"), "/tonemap.spv")),
         "water" => include_bytes!(concat!(env!("OUT_DIR"), "/water.spv")),
         "live" => include_bytes!(concat!(env!("OUT_DIR"), "/live.spv")),
@@ -417,6 +421,24 @@ fn make_res(ctx: &Ctx, w: u32, h: u32) -> Result<[Buffer; 2]> {
         ctx.device.cmd_fill_buffer(cmd, b.buf, 0, vk::WHOLE_SIZE, 0);
     })?;
     Ok([a, b])
+}
+
+fn make_den(ctx: &Ctx, w: u32, h: u32) -> Result<[Buffer; 5]> {
+    let size = (w as u64 * h as u64 * 32).max(32);
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+    let c = ctx.buffer(size, usage, MemoryLocation::GpuOnly, "comp")?;
+    let a = ctx.buffer(size, usage, MemoryLocation::GpuOnly, "filt0")?;
+    let b = ctx.buffer(size, usage, MemoryLocation::GpuOnly, "filt1")?;
+    let t = ctx.buffer((w.div_ceil(16) as u64 * h.div_ceil(16) as u64 * 4).max(16), usage, MemoryLocation::GpuOnly, "tile_ris")?;
+    let ntiles = w.div_ceil(16) as u64 * h.div_ceil(16) as u64;
+    let l = ctx.buffer(16 + ntiles * 4, usage | vk::BufferUsageFlags::INDIRECT_BUFFER, MemoryLocation::GpuOnly, "tile_list")?;
+    ctx.one_time(|cmd| unsafe {
+        ctx.device.cmd_fill_buffer(cmd, c.buf, 0, vk::WHOLE_SIZE, 0);
+        ctx.device.cmd_fill_buffer(cmd, t.buf, 0, vk::WHOLE_SIZE, 0);
+        ctx.device.cmd_fill_buffer(cmd, l.buf, 0, 4, 0);
+        ctx.device.cmd_fill_buffer(cmd, l.buf, 4, 8, 1);
+    })?;
+    Ok([c, a, b, t, l])
 }
 
 fn make_targets(ctx: &Ctx, w: u32, h: u32) -> Result<Targets> {
@@ -735,6 +757,11 @@ impl Renderer {
             T::SAMPLED_IMAGE,
             T::STORAGE_BUFFER,
             T::STORAGE_BUFFER,
+            T::STORAGE_BUFFER,
+            T::STORAGE_BUFFER,
+            T::STORAGE_BUFFER,
+            T::STORAGE_BUFFER,
+            T::STORAGE_BUFFER,
         ];
         let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let (set_layouts, layout, pool, sets0, set1) = unsafe {
@@ -860,6 +887,10 @@ impl Renderer {
         let p_integrate = compute_pipeline(&ctx, layout, m_v, c"integrate")?;
         let p_lighting = compute_pipeline(&ctx, layout, m_l, c"main")?;
         let p_scatter = compute_pipeline(&ctx, layout, m_l, c"scatter")?;
+        let m_den = ctx.shader(spv("denoise"))?;
+        let p_atrous = compute_pipeline(&ctx, layout, m_den, c"atrous")?;
+        let p_composite = compute_pipeline(&ctx, layout, m_den, c"composite")?;
+        unsafe { ctx.device.destroy_shader_module(m_den, None) };
         let m_live = ctx.shader(spv("live"))?;
         let p_live = compute_pipeline(&ctx, layout, m_live, c"direct")?;
         let p_bounce = compute_pipeline(&ctx, layout, m_live, c"bounce")?;
@@ -1048,6 +1079,7 @@ impl Renderer {
             .map(|d| (d.first, d.count, [d.tex, d.tex2, d.flags, d.obj, d.surf[0], d.surf[1], d.surf[2], d.surf[3]]))
             .collect();
         let res = make_res(&ctx, w, h)?;
+        let den = make_den(&ctx, w, h)?;
         let mut r = Renderer {
             ctx,
             set_layouts,
@@ -1122,6 +1154,9 @@ impl Renderer {
             scene_radius: (world.maxs - world.mins).length() * 0.5,
             frame_index: 0,
             res,
+            den,
+            p_atrous,
+            p_composite,
             prev_view_proj: Mat4::IDENTITY,
             last_layer_mats: vec![],
             sky_base,
@@ -1232,6 +1267,11 @@ impl Renderer {
                 (40, vk::DescriptorType::STORAGE_BUFFER, self.obj_buf.buf),
                 (43, vk::DescriptorType::STORAGE_BUFFER, self.res[parity].buf),
                 (44, vk::DescriptorType::STORAGE_BUFFER, self.res[1 - parity].buf),
+                (45, vk::DescriptorType::STORAGE_BUFFER, self.den[0].buf),
+                (46, vk::DescriptorType::STORAGE_BUFFER, self.den[1].buf),
+                (47, vk::DescriptorType::STORAGE_BUFFER, self.den[2].buf),
+                (48, vk::DescriptorType::STORAGE_BUFFER, self.den[3].buf),
+                (49, vk::DescriptorType::STORAGE_BUFFER, self.den[4].buf),
             ];
             let bi: Vec<[vk::DescriptorBufferInfo; 1]> = buf_infos
                 .iter()
@@ -1278,6 +1318,10 @@ impl Renderer {
         let nt = make_targets(&self.ctx, w, h)?;
         let nr = make_res(&self.ctx, w, h)?;
         for b in std::mem::replace(&mut self.res, nr) {
+            self.ctx.destroy_buffer(b);
+        }
+        let nd = make_den(&self.ctx, w, h)?;
+        for b in std::mem::replace(&mut self.den, nd) {
             self.ctx.destroy_buffer(b);
         }
         let old = std::mem::replace(&mut self.targets, nt);
@@ -1740,10 +1784,27 @@ impl Renderer {
                 d.cmd_dispatch(cmd, (w / 2).max(1).div_ceil(16), (h / 2).max(1).div_ceil(16), 1);
                 ctx.memory_barrier(cmd);
             }
+            d.cmd_fill_buffer(cmd, self.den[4].buf, 0, 4, 0);
             ctx.memory_barrier(cmd);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_lighting);
             d.cmd_dispatch(cmd, w.div_ceil(16), h.div_ceil(16), 1);
             ctx.memory_barrier(cmd);
+            if p.ris && p.mode == 2 {
+                let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_atrous);
+                let mut src = 0u32;
+                for it in 0..4u32 {
+                    let dst = 1 - src;
+                    d.cmd_push_constants(cmd, self.layout, stages, 0, bytemuck::cast_slice(&[1u32 << it, src, dst, 0]));
+                    d.cmd_dispatch_indirect(cmd, self.den[4].buf, 0);
+                    ctx.memory_barrier(cmd);
+                    src = dst;
+                }
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_composite);
+                d.cmd_push_constants(cmd, self.layout, stages, 0, bytemuck::cast_slice(&[0u32, src, 0, 0]));
+                d.cmd_dispatch_indirect(cmd, self.den[4].buf, 0);
+                ctx.memory_barrier(cmd);
+            }
 
             d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.qpool, 4);
             if !self.water_draws.is_empty() {
@@ -2112,7 +2173,7 @@ impl Renderer {
         unsafe {
             let d = &ctx.device;
             let _ = d.device_wait_idle();
-            for p in [self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap, self.p_skybake] {
+            for p in [self.p_atrous, self.p_composite, self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap, self.p_skybake] {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
@@ -2146,7 +2207,8 @@ impl Renderer {
         ctx.destroy_image(self.lrest);
         ctx.destroy_image(self.skyvis);
         let [r0, r1] = self.res;
-        for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf, self.tri_buf, self.budget_buf, self.obj_buf, r0, r1] {
+        let [d0, d1, d2, d3, d4] = self.den;
+        for b in [d0, d1, d2, d3, d4, self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf, self.tri_buf, self.budget_buf, self.obj_buf, r0, r1] {
             ctx.destroy_buffer(b);
         }
         ctx

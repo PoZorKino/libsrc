@@ -16,6 +16,20 @@ static const uint RIS_CANDIDATES = 8u;
 [[vk::binding(43, 0)]] RWStructuredBuffer<Hist> hist_out;
 [[vk::binding(44, 0)]] StructuredBuffer<Hist> hist_in;
 
+struct Comp {
+    float3 r;
+    uint flag;
+    float tr;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+
+[[vk::binding(45, 0)]] RWStructuredBuffer<Comp> comp_out;
+[[vk::binding(46, 0)]] RWStructuredBuffer<uint4> noisy_out;
+[[vk::binding(48, 0)]] RWStructuredBuffer<uint> tile_ris;
+[[vk::binding(49, 0)]] RWStructuredBuffer<uint> tile_list;
+
 uint pcg(inout uint st) {
     st = st * 747796405u + 2891336453u;
     uint w = ((st >> ((st >> 28u) + 4u)) ^ st) * 277803737u;
@@ -186,9 +200,24 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
     }
     GroupMemoryBarrierWithGroupSync();
     uint tn = min(tile_count, 1024u);
+    bool tile_has_ris = frame.extra.z != 0u && tn > 64u && frame.counts.y == 2u;
+    if (li == 0u) {
+        uint tix = wg.y * ((uint(frame.screen.x) + 15u) / 16u) + wg.x;
+        tile_ris[tix] = tile_has_ris ? 1u : 0u;
+        if (tile_has_ris) {
+            uint k;
+            InterlockedAdd(tile_list[0], 1u, k);
+            tile_list[4u + k] = tix;
+        }
+    }
     if (!inside) {
         return;
     }
+    uint cflag = 0u;
+    float3 cr = float3(0.0);
+    float ctr = 1.0;
+    float3 nd = float3(0.0);
+    float3 nsp = float3(0.0);
 
     float2 uv = (float2(id.xy) + 0.5) * frame.screen.zw;
     float2 ndc = uv * 2.0 - 1.0;
@@ -251,7 +280,7 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
             if ((mode != 0u && mode != 3u && mode < 8u) || mode == 12u) {
                 float noise = ign(float2(id.xy));
                 float3 ng = geo_normal(px, p, size, n);
-                bool ris = frame.extra.z != 0u && tn > 32u;
+                bool ris = frame.extra.z != 0u && tn > 64u;
                 for (uint j = 0u; j < tn; j++) {
                     Light l = lights[tile_lights[j]];
                     if (ris && l.kind != KIND_SUN) {
@@ -338,8 +367,14 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                     hd = lerp(hd, cd, ha);
                     hs = lerp(hs, cs, ha);
                     age = min(age + 1.0, 64.0);
-                    direct += hd;
-                    spec += hs;
+                    if (mode == 2u) {
+                        cflag = 1u;
+                        nd = hd;
+                        nsp = hs;
+                    } else {
+                        direct += hd;
+                        spec += hs;
+                    }
                     Hist o;
                     o.pos = p;
                     o.nrm = pack_nrm(n);
@@ -358,7 +393,12 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                     direct = float3(sv, frac(lmv.z * 512.0), frac(lmv.w * 512.0));
                 }
                 if (estimate) {
-                    indirect = max(baked - direct, float3(0.0)) * frame.params.y;
+                    if (cflag != 0u) {
+                        cr = baked - direct;
+                        cflag |= 2u;
+                    } else {
+                        indirect = max(baked - direct, float3(0.0)) * frame.params.y;
+                    }
                 }
             }
             if (mode >= 8u && mode != 12u) {
@@ -532,6 +572,7 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
         float w = depth_slice(lin) - 0.5 / float(dims3(vol_integrated).z);
         float4 fv = vol_integrated.SampleLevel(samp_clamp, float3(uv, clamp(w, 0.0, 1.0)), 0.0);
         color = color * fv.a + fv.rgb;
+        ctr = fv.a;
         if (frame.params.z > 0.0) {
             float2 sts = 1.0 / float2(dims2(scatter_in));
             float3 sc = float3(0.0);
@@ -546,6 +587,17 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
         }
     }
     hdr_out[px] = float4(color, 1.0);
+    Comp co;
+    co.r = cr;
+    co.flag = cflag;
+    co.tr = ctr;
+    co.pad0 = 0.0;
+    co.pad1 = 0.0;
+    co.pad2 = 0.0;
+    if (tile_has_ris) {
+        comp_out[uint(px.y) * size.x + uint(px.x)] = co;
+        noisy_out[uint(px.y) * size.x + uint(px.x)] = uint4(f32tof16(nd.x) | (f32tof16(nd.y) << 16u), f32tof16(nd.z) | (f32tof16(nsp.x) << 16u), f32tof16(nsp.y) | (f32tof16(nsp.z) << 16u), cflag & 1u);
+    }
 }
 
 [shader("compute")]
