@@ -134,7 +134,7 @@ void direct(uint3 id : SV_DispatchThreadID) {
     uint ns = min(lpc.nsph & 0xffu, 6u);
     for (uint i = 0u; i < ns; i++) {
         float4 sp = lpc.sph[i];
-        if (distance(lx.pos, sp.xyz) < sp.w + lx.pad + 4.0) {
+        if (distance(lx.pos, sp.xyz) < sp.w * 1.5 + lx.pad + 32.0) {
             reset = true;
         }
     }
@@ -255,7 +255,7 @@ void direct(uint3 id : SV_DispatchThreadID) {
 }
 
 float3 total_at(float2 uv) {
-    return live_in.SampleLevel(samp_clamp, uv, 0.0).rgb + bounce_in.SampleLevel(samp_clamp, uv, 0.0).rgb;
+    return max(live_in.SampleLevel(samp_clamp, uv, 0.0).rgb, float3(0.0)) + bounce_in.SampleLevel(samp_clamp, uv, 0.0).rgb;
 }
 
 [shader("compute")]
@@ -279,7 +279,12 @@ void bounce(uint3 id : SV_DispatchThreadID) {
         float4 pv = bounce_out[bpx];
         bounce_out[bpx] = float4(pv.rgb, 0.0);
     }
-    if (((idx / 64u + lpc.seed) % lpc.period) != 0u) {
+    float4 pv0 = bounce_out[bpx];
+    if (!breset && pv0.a < 0.0) {
+        return;
+    }
+    bool fast = (lpc.nsph & 0x200u) != 0u && pv0.a < 64.0;
+    if (!fast && ((idx / 64u + lpc.seed) % lpc.period) != 0u) {
         return;
     }
     float3 p = lx.pos;
@@ -312,6 +317,10 @@ void bounce(uint3 id : SV_DispatchThreadID) {
             continue;
         }
         Tri tr = tris[rq.CommittedPrimitiveIndex()];
+        if (tr.uv01.x < -1.5) {
+            sum += tr.uv01.yzw * tr.refl.rgb;
+            continue;
+        }
         if (tr.uv01.x < 0.0) {
             continue;
         }
@@ -356,4 +365,78 @@ void skybake(uint3 id : SV_DispatchThreadID) {
         }
     }
     skyvis_out[px] = hits / float(rays);
+}
+
+uint changed_light(uint k) {
+    float4 v = lpc.sph[k / 4u];
+    return asuint(v[k % 4u]);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void delta(uint3 id : SV_DispatchThreadID) {
+    uint idx = id.x + id.y * lpc.stride;
+    if (idx >= lpc.count) {
+        return;
+    }
+    Luxel lx = luxels[idx];
+    int2 px = int2(int(lx.xy & 0xffffu), int(lx.xy >> 16u));
+    if (bounce_out[px].a >= 0.0) {
+        return;
+    }
+    float3 n = lx.n;
+    uint nch = min(lpc.nsph & 0xffu, 24u);
+    bool restart = (lpc.nsph & 0x400u) != 0u;
+    float4 mk = lmask_out[px];
+    if (restart) {
+        bool sig = false;
+        for (uint k = 0u; k < nch; k++) {
+            Light cur = lights[changed_light(k)];
+            Light old = lights[lpc.tier + k];
+            if (lum(unshadowed(cur, lx.pos, n)) > 1e-3 || lum(unshadowed(old, lx.pos, n)) > 1e-3) {
+                sig = true;
+            }
+        }
+        if (sig) {
+            mk.a = 0.0;
+        } else {
+            if (any(mk.rgb != float3(0.0))) {
+                float4 lv = live_out[px];
+                live_out[px] = float4(lv.rgb - mk.rgb, lv.a);
+            }
+            mk = float4(0.0, 0.0, 0.0, float(lpc.goal));
+        }
+        lmask_out[px] = mk;
+    }
+    if (mk.a >= float(lpc.goal)) {
+        return;
+    }
+    uint prev_budget;
+    InterlockedAdd(budget_ctr[0], 1u, prev_budget);
+    if (prev_budget >= lpc.budget) {
+        return;
+    }
+    uint seed = hash(idx * 9781u + lpc.seed * 6151u + 11u);
+    float3x3 tb = basis_of(n);
+    float jx = (rnd(seed) - 0.5) * lx.pad;
+    float jy = (rnd(seed) - 0.5) * lx.pad;
+    float3 p = lx.pos + tb[0] * jx + tb[1] * jy;
+    float3 ro = snap(p, n, lx.pos);
+    float3 d = float3(0.0);
+    for (uint k = 0u; k < nch; k++) {
+        Light cur = lights[changed_light(k)];
+        Light old = lights[lpc.tier + k];
+        float3 uc = unshadowed(cur, p, n);
+        if (lum(uc) > 0.0) {
+            d += uc * light_vis(cur, ro, n, seed);
+        }
+        float3 uo = unshadowed(old, p, n);
+        if (lum(uo) > 0.0) {
+            d -= uo * light_vis(old, ro, n, seed);
+        }
+    }
+    float3 nm = lerp(mk.rgb, d, 1.0 / (mk.a + 1.0));
+    float4 lv = live_out[px];
+    live_out[px] = float4(lv.rgb + nm - mk.rgb, lv.a);
+    lmask_out[px] = float4(nm, mk.a + 1.0);
 }

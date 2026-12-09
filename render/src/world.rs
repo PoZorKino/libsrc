@@ -237,6 +237,7 @@ pub struct World {
     pub live_size: (u32, u32),
     pub lm_full: Vec<f32>,
     pub lm_indirect: Option<Vec<f32>>,
+    pub live_seed: Vec<f32>,
     pub luxels: Vec<Luxel>,
     pub vert_refl: Vec<[f32; 3]>,
     pub lights: Vec<Light>,
@@ -954,6 +955,25 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
     }
     let live_w = live_packer.width;
     let live_h = (live_packer.y + live_packer.row_h).max(1).next_multiple_of(64);
+    let mut live_seed = vec![0f32; (live_w * live_h * 4) as usize];
+    let bake_at = |x: f32, y: f32| -> [f32; 3] {
+        let x0 = x.floor().clamp(0.0, (lm_w - 1) as f32);
+        let y0 = y.floor().clamp(0.0, (lm_h - 1) as f32);
+        let fx = (x - x0).clamp(0.0, 1.0);
+        let fy = (y - y0).clamp(0.0, 1.0);
+        let x1 = (x0 + 1.0).min((lm_w - 1) as f32);
+        let y1 = (y0 + 1.0).min((lm_h - 1) as f32);
+        let at = |xx: f32, yy: f32| {
+            let d = ((yy as usize) * lm_w as usize + xx as usize) * 4;
+            [lm_full[d], lm_full[d + 1], lm_full[d + 2]]
+        };
+        let (a, b, c, e) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+        let mut o = [0f32; 3];
+        for i in 0..3 {
+            o[i] = (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + e[i] * fx) * fy;
+        }
+        o
+    };
     for (lf, &(lx, ly, lw, lh, k)) in lux_faces.iter().zip(placed.iter()) {
         let size = lf.lsize / k;
         for by in -1..=lh as i32 {
@@ -964,6 +984,10 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
                 let ax = (lx as i32 + bx) as u32;
                 let ay = (ly as i32 + by) as u32;
                 luxels.push(Luxel { pos: p.into(), xy: ax | (ay << 16), n: n.into(), pad: if clamped { size * 0.25 } else { size } });
+                let c = bake_at(lf.ox as f32 + cx / k, lf.oy as f32 + cy / k);
+                let d = ((ay * live_w + ax) * 4) as usize;
+                live_seed[d..d + 3].copy_from_slice(&c);
+                live_seed[d + 3] = 1.0;
             }
         }
         for v in vertices[lf.vstart..lf.vend].iter_mut() {
@@ -1186,6 +1210,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
         linear: tc.surf.values().map(|v| v[0]).filter(|&b| b != u32::MAX).collect(),
         lm_full,
         lm_indirect,
+        live_seed,
         luxels,
         vert_refl,
         lights,

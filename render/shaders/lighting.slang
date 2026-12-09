@@ -420,10 +420,12 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                         gq.Proceed();
                         if (gq.CommittedStatus() != COMMITTED_NOTHING) {
                             Tri tr = tris[gq.CommittedPrimitiveIndex()];
-                            if (tr.uv01.x >= 0.0) {
+                            if (tr.uv01.x < -1.5) {
+                                cg = tr.uv01.yzw * tr.refl.rgb * max(dot(n, gd), 0.0) / max(dot(ng, gd), 1e-3);
+                            } else if (tr.uv01.x >= 0.0) {
                                 float2 b = gq.CommittedTriangleBarycentrics();
                                 float2 tuv = tr.uv01.xy * (1.0 - b.x - b.y) + tr.uv01.zw * b.x + tr.uv2 * b.y;
-                                float3 tot = live_in.SampleLevel(samp_clamp, tuv, 0.0).rgb + bounce_in.SampleLevel(samp_clamp, tuv, 0.0).rgb;
+                                float3 tot = max(live_in.SampleLevel(samp_clamp, tuv, 0.0).rgb, float3(0.0)) + bounce_in.SampleLevel(samp_clamp, tuv, 0.0).rgb;
                                 cg = tot * tr.refl.rgb * max(dot(n, gd), 0.0) / max(dot(ng, gd), 1e-3);
                             }
                         }

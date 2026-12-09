@@ -181,6 +181,28 @@ struct Targets {
 }
 
 const LIVE_TARGET: u32 = 96;
+const DELTA_GOAL: u32 = 32;
+const DELTA_SLOTS: usize = 24;
+
+fn gpu_light_plain(l: &crate::world::Light) -> GpuLight {
+    GpuLight {
+        pos: l.pos.into(),
+        kind: match l.kind {
+            LightKind::Point => 0,
+            LightKind::Spot => 1,
+            LightKind::Sun => 2,
+            LightKind::Surface => 3,
+        },
+        color: l.color.into(),
+        range: l.range,
+        dir: l.dir.into(),
+        exponent: l.exponent,
+        atten: l.atten.into(),
+        shadow: -1,
+        cone: [l.stopdot, l.stopdot2, 2.0, l.range.max(8.0)],
+        extra: [0.0; 4],
+    }
+}
 
 fn live_key(l: &crate::world::Light) -> [f32; 18] {
     let kind = match l.kind {
@@ -227,6 +249,13 @@ pub struct Renderer {
     live_sph: Vec<[f32; 4]>,
     tier_frames: u32,
     direct_left: u32,
+    live_seeded: bool,
+    live_local: bool,
+    live_delta: bool,
+    live_orig: Vec<crate::world::Light>,
+    live_chg: Vec<(usize, [f32; 18])>,
+    delta_restart: bool,
+    p_delta: vk::Pipeline,
     bounce_left: u32,
     live_budget: u32,
     bounce_budget: u32,
@@ -897,6 +926,7 @@ impl Renderer {
         let p_live = compute_pipeline(&ctx, layout, m_live, c"direct")?;
         let p_bounce = compute_pipeline(&ctx, layout, m_live, c"bounce")?;
         let p_skybake = compute_pipeline(&ctx, layout, m_live, c"skybake")?;
+        let p_delta = compute_pipeline(&ctx, layout, m_live, c"delta")?;
         unsafe { ctx.device.destroy_shader_module(m_live, None) };
         let occ: Vec<u32> = world
             .draws
@@ -937,6 +967,16 @@ impl Renderer {
                         [-1.0, -1.0]
                     }
                 };
+                if t[0] as usize >= world.vert_refl.len() {
+                    let mut c = [0f32; 3];
+                    for &i in t {
+                        let v = &world.vertices[i as usize];
+                        c[0] += v.lmuv[0] / 3.0;
+                        c[1] += v.lmuv[1] / 3.0;
+                        c[2] += v.alpha / 3.0;
+                    }
+                    return [-2.0, c[0].max(0.0), c[1].max(0.0), c[2].max(0.0), -1.0, -1.0, lw0 as f32, lh0 as f32, 0.35, 0.35, 0.35, 0.0];
+                }
                 let r = world.vert_refl.get(t[0] as usize).copied().unwrap_or([0.3; 3]);
                 let (a, b, c) = (uv(t[0]), uv(t[1]), uv(t[2]));
                 [a[0], a[1], b[0], b[1], c[0], c[1], lw0 as f32, lh0 as f32, r[0], r[1], r[2], 0.0]
@@ -969,34 +1009,32 @@ impl Renderer {
         let lrest = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "live rest")?;
         let skyvis = ctx.image(&ImageDesc::d2(vk::Format::R32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "sky vis")?;
         let budget_buf = ctx.buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuOnly, "live budget")?;
+        let seeded = luxel_count > 0 && std::env::var("SRCRENDER_LIVE_COLD").is_err();
+        if seeded {
+            ctx.upload_images(&[(&live, vec![bytemuck::cast_slice(&world.live_seed)])])?;
+        }
+        let rest_init = if seeded { LIVE_TARGET as f32 } else { 0.0 };
+        let bounce_init = if seeded { -1.0 } else { 0.0 };
         ctx.one_time(|cmd| unsafe {
             let whole = [vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }];
             ctx.img_barrier(cmd, &lstate, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
             ctx.device.cmd_clear_color_image(cmd, lstate.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { uint32: [u32::MAX; 4] }, &whole);
             ctx.img_barrier(cmd, &skyvis, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
             ctx.device.cmd_clear_color_image(cmd, skyvis.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [1.0; 4] }, &whole);
-            for im in [&lmask, &lrest] {
-                ctx.img_barrier(cmd, im, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
-                ctx.device.cmd_clear_color_image(cmd, im.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0; 4] }, &whole);
-            }
+            ctx.img_barrier(cmd, &lmask, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+            ctx.device.cmd_clear_color_image(cmd, lmask.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, if seeded { DELTA_GOAL as f32 } else { 0.0 }] }, &whole);
+            ctx.img_barrier(cmd, &lrest, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+            ctx.device.cmd_clear_color_image(cmd, lrest.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, rest_init] }, &whole);
             ctx.img_barrier(cmd, &live2, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
-            ctx.device.cmd_clear_color_image(
-                cmd,
-                live2.image,
-                vk::ImageLayout::GENERAL,
-                &vk::ClearColorValue { float32: [0.0; 4] },
-                &[vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }],
-            );
-            ctx.img_barrier(cmd, &live, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
-            ctx.device.cmd_clear_color_image(
-                cmd,
-                live.image,
-                vk::ImageLayout::GENERAL,
-                &vk::ClearColorValue { float32: [0.0; 4] },
-                &[vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }],
-            );
+            ctx.device.cmd_clear_color_image(cmd, live2.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, bounce_init] }, &whole);
+            if seeded {
+                ctx.img_barrier(cmd, &live, vk::ImageLayout::READ_ONLY_OPTIMAL, vk::ImageLayout::GENERAL);
+            } else {
+                ctx.img_barrier(cmd, &live, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+                ctx.device.cmd_clear_color_image(cmd, live.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.0; 4] }, &whole);
+            }
         })?;
-        eprintln!("live vrad: {} luxels", luxel_count);
+        eprintln!("live vrad: {} luxels{}", luxel_count, if seeded { ", seeded from bake" } else { "" });
         let m_w = ctx.shader(spv("water"))?;
         let p_water = gfx_pipeline(
             &ctx,
@@ -1103,17 +1141,24 @@ impl Renderer {
             lmask,
             lrest,
             budget_buf,
-            live_snap: Vec::new(),
+            live_snap: if seeded { world.lights.iter().map(live_key).collect() } else { Vec::new() },
             skyvis,
             p_skybake,
             obj_buf,
             obj_mats: vec![Mat4::IDENTITY; obj_bounds.len() + 1],
             obj_bounds,
             live_params: [-1.0; 3],
-            live_global: true,
+            live_global: !seeded,
             live_sph: Vec::new(),
             tier_frames: 0,
             direct_left: 0,
+            live_seeded: seeded,
+            live_local: false,
+            live_delta: seeded,
+            live_orig: if seeded { world.lights.clone() } else { Vec::new() },
+            live_chg: Vec::new(),
+            delta_restart: false,
+            p_delta,
             bounce_left: 0,
             live_budget: std::env::var("SRCRENDER_LIVE_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(1_000_000u32).max(1),
             bounce_budget: std::env::var("SRCRENDER_BOUNCE_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(500_000u32).max(1),
@@ -1695,7 +1740,43 @@ impl Renderer {
             }
 
             d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.qpool, 3);
-            if self.luxel_count > 0 {
+            let lp = [p.light_size, p.sun_angle, p.sky];
+            if self.live_seeded {
+                self.live_params = lp;
+                self.live_seeded = false;
+            }
+            if self.live_delta && p.mode >= 8 {
+                self.live_delta = false;
+                self.live_global = true;
+            }
+            if self.luxel_count > 0 && self.live_delta {
+                let keys: Vec<[f32; 18]> = self.lights.iter().map(live_key).collect();
+                let mut fallback = keys.len() < self.live_orig.len();
+                let mut chg: Vec<(usize, [f32; 18])> = Vec::new();
+                for (i, k) in keys.iter().enumerate() {
+                    let o = self.live_orig.get(i).map(live_key);
+                    if o != Some(*k) {
+                        if k[16] == 2.0 || o.is_some_and(|o| o[16] == 2.0) {
+                            fallback = true;
+                        }
+                        chg.push((i, *k));
+                    }
+                }
+                if chg.len() > DELTA_SLOTS {
+                    fallback = true;
+                }
+                if fallback {
+                    self.live_delta = false;
+                    self.live_global = true;
+                } else if chg != self.live_chg {
+                    if std::env::var("SRCRENDER_LIVE_DEBUG").is_ok() {
+                        eprintln!("live delta restart frame {} changed {:?}", self.frame_index, chg.iter().map(|c| c.0).collect::<Vec<_>>());
+                    }
+                    self.live_chg = chg;
+                    self.delta_restart = true;
+                }
+                self.live_snap = keys;
+            } else if self.luxel_count > 0 {
                 let keys: Vec<[f32; 18]> = self.lights.iter().map(live_key).collect();
                 if keys.len() != self.live_snap.len() {
                     let n0 = self.live_snap.len();
@@ -1721,27 +1802,77 @@ impl Renderer {
                         }
                     }
                 }
+                if std::env::var("SRCRENDER_LIVE_DEBUG").is_ok() && (self.live_global || !self.live_sph.is_empty()) {
+                    eprintln!("live reset frame {} global {} sph {:?}", self.frame_index, self.live_global, self.live_sph);
+                }
                 self.live_snap = keys;
             }
-            let lp = [p.light_size, p.sun_angle, p.sky];
             if lp != self.live_params {
                 self.live_params = lp;
                 self.live_global = true;
             }
-            if self.luxel_count > 0 && (p.mode >= 8 || (p.gi && p.mode == 2)) {
+            if self.live_global {
+                self.live_delta = false;
+            }
+            if self.luxel_count > 0 && self.live_delta && p.gi && p.mode == 2 {
+                let lc = self.luxel_count as u64;
+                if self.delta_restart {
+                    self.direct_left = (DELTA_GOAL as u64 * lc.div_ceil(self.live_budget as u64)) as u32 + 2;
+                }
+                if self.direct_left > 0 {
+                    let cap = self.light_buf.size as usize / std::mem::size_of::<GpuLight>();
+                    let base = cap - DELTA_SLOTS;
+                    let zero = crate::world::Light { color: Vec3::ZERO, ..self.lights[self.live_chg.first().map_or(0, |c| c.0)].clone() };
+                    let olds: Vec<GpuLight> = self.live_chg.iter().map(|&(i, _)| gpu_light_plain(self.live_orig.get(i).unwrap_or(&zero))).collect();
+                    if !olds.is_empty() {
+                        self.light_buf.write(base * std::mem::size_of::<GpuLight>(), &olds);
+                    }
+                    let groups = self.luxel_count.div_ceil(64);
+                    let gx = groups.min(65535);
+                    let gy = groups.div_ceil(gx);
+                    let mut pc = [0u32; 32];
+                    pc[0] = self.luxel_count;
+                    pc[1] = gx * 64;
+                    pc[2] = self.frame_index as u32;
+                    pc[3] = self.live_chg.len() as u32 | if self.delta_restart { 0x400 } else { 0 };
+                    pc[4] = self.live_budget;
+                    pc[5] = base as u32;
+                    pc[6] = DELTA_GOAL;
+                    for (k, c) in self.live_chg.iter().enumerate() {
+                        pc[8 + k] = c.0 as u32;
+                    }
+                    let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
+                    d.cmd_fill_buffer(cmd, self.budget_buf.buf, 0, 16, 0);
+                    ctx.memory_barrier(cmd);
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_delta);
+                    d.cmd_push_constants(cmd, self.layout, stages, 0, bytemuck::cast_slice(&pc));
+                    d.cmd_dispatch(cmd, gx, gy, 1);
+                    ctx.memory_barrier(cmd);
+                    self.direct_left -= 1;
+                }
+                self.delta_restart = false;
+            } else if self.luxel_count > 0 && (p.mode >= 8 || (p.gi && p.mode == 2)) {
                 let lc = self.luxel_count as u64;
                 let target = LIVE_TARGET;
                 if self.live_global || self.live_sph.len() > 6 {
                     self.live_global = true;
+                    self.live_local = false;
                     self.tier_frames = 0;
                     self.direct_left = (target as u64 * lc.div_ceil(self.live_budget as u64)) as u32 + target + 2;
                 } else if !self.live_sph.is_empty() {
-                    self.tier_frames = 0;
-                    self.direct_left = self.direct_left.max((target as u64 * lc.div_ceil(self.live_budget as u64)) as u32 + target + 2);
+                    if self.direct_left == 0 {
+                        self.live_local = true;
+                    }
+                    if self.live_local {
+                        self.direct_left = self.direct_left.max(target * 3 + 2);
+                    } else {
+                        self.tier_frames = 0;
+                        self.direct_left = self.direct_left.max((target as u64 * lc.div_ceil(self.live_budget as u64)) as u32 + target + 2);
+                    }
                 }
                 let period = self.luxel_count.div_ceil(self.bounce_budget).max(1);
                 if self.live_global || !self.live_sph.is_empty() || self.direct_left > 0 {
-                    self.bounce_left = self.bounce_left.max(64 * period);
+                    self.bounce_left = self.bounce_left.max(if self.live_local { 72 } else { 64 * period });
                 }
                 let groups = self.luxel_count.div_ceil(64);
                 let gx = groups.min(65535);
@@ -1750,9 +1881,9 @@ impl Renderer {
                 pc[0] = self.luxel_count;
                 pc[1] = gx * 64;
                 pc[2] = self.frame_index as u32;
-                pc[3] = self.live_sph.len().min(6) as u32 | if self.live_global { 0x100 } else { 0 };
+                pc[3] = self.live_sph.len().min(6) as u32 | if self.live_global { 0x100 } else { 0 } | if self.live_local { 0x200 } else { 0 };
                 pc[4] = self.live_budget;
-                pc[5] = ((self.tier_frames as u64 * self.live_budget as u64) / lc).min(target as u64) as u32;
+                pc[5] = if self.live_local { target } else { ((self.tier_frames as u64 * self.live_budget as u64) / lc).min(target as u64) as u32 };
                 pc[6] = target;
                 pc[7] = period;
                 for (k, sp) in self.live_sph.iter().take(6).enumerate() {
@@ -2110,7 +2241,7 @@ impl Renderer {
     }
 
     pub fn add_light(&mut self, l: crate::world::Light) -> Option<usize> {
-        if (self.lights.len() + 1) * std::mem::size_of::<GpuLight>() > self.light_buf.size as usize {
+        if (self.lights.len() + 1 + DELTA_SLOTS) * std::mem::size_of::<GpuLight>() > self.light_buf.size as usize {
             return None;
         }
         self.lights.push(l);
@@ -2175,7 +2306,7 @@ impl Renderer {
         unsafe {
             let d = &ctx.device;
             let _ = d.device_wait_idle();
-            for p in [self.p_atrous, self.p_composite, self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap, self.p_skybake] {
+            for p in [self.p_atrous, self.p_composite, self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap, self.p_skybake, self.p_delta] {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);

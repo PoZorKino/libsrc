@@ -108,6 +108,7 @@ fn parse_args() -> Result<Args> {
             "--noshadows" => a.params.shadows = false,
             "--exact-lights" => a.params.ris = false,
             "--gi" => a.params.gi = true,
+            "--no-gi" => a.params.gi = false,
             "--light-size" => a.params.light_size = next(&mut i)?.parse()?,
             "--indirect-scale" => a.params.indirect_scale = next(&mut i)?.parse()?,
             "--move-light" => {
