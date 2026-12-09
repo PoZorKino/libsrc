@@ -909,16 +909,25 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
         dens *= 1.25;
     }
     let mut live_packer = Packer { width: 4096, x: 0, y: 0, row_h: 0 };
-    let mut placed: Vec<(u32, u32, u32, u32, f32)> = Vec::with_capacity(lux_faces.len());
-    for lf in &lux_faces {
-        let k = live_k(lf, dens);
-        let lw = ((lf.w - 1) as f32 * k).ceil() as u32 + 1;
-        let lh = ((lf.h - 1) as f32 * k).ceil() as u32 + 1;
+    let sizes: Vec<(u32, u32, f32)> = lux_faces
+        .iter()
+        .map(|lf| {
+            let k = live_k(lf, dens);
+            let lw = ((lf.w - 1) as f32 * k).ceil() as u32 + 1;
+            let lh = ((lf.h - 1) as f32 * k).ceil() as u32 + 1;
+            (lw, lh, k)
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(sizes[i].1), std::cmp::Reverse(sizes[i].0)));
+    let mut placed: Vec<(u32, u32, u32, u32, f32)> = vec![(0, 0, 0, 0, 0.0); sizes.len()];
+    for &i in &order {
+        let (lw, lh, k) = sizes[i];
         let (x, y) = live_packer.place(lw + 2, lh + 2);
-        placed.push((x + 1, y + 1, lw, lh, k));
+        placed[i] = (x + 1, y + 1, lw, lh, k);
     }
     let live_w = live_packer.width;
-    let live_h = (live_packer.y + live_packer.row_h).max(1).next_power_of_two();
+    let live_h = (live_packer.y + live_packer.row_h).max(1).next_multiple_of(64);
     for (lf, &(lx, ly, lw, lh, k)) in lux_faces.iter().zip(placed.iter()) {
         let size = lf.lsize / k;
         for by in -1..=lh as i32 {

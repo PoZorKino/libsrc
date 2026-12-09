@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use ash::vk;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc};
 use gpu_allocator::MemoryLocation;
@@ -218,7 +218,8 @@ impl Ctx {
                 location: loc,
                 linear: true,
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })?;
+            })
+            .with_context(|| format!("buffer {} ({} MB)", name, req.size >> 20))?;
             self.device.bind_buffer_memory(buf, alloc.memory(), alloc.offset())?;
             Ok(Buffer { buf, alloc: Some(alloc), size })
         }
@@ -279,7 +280,8 @@ impl Ctx {
                 location: MemoryLocation::GpuOnly,
                 linear: false,
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })?;
+            })
+            .with_context(|| format!("image {} ({} MB)", name, req.size >> 20))?;
             self.device.bind_image_memory(image, alloc.memory(), alloc.offset())?;
             let aspect = if is_depth(d.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
             let mut img = Image {
