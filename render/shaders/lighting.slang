@@ -337,7 +337,7 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                     }
                     direct += l.color * (lf.w * ndl * sh);
                     if (f0 > 0.0 && sh > 0.0) {
-                        spec += l.color * (lf.w * ndl * sh * spec_ggx(n, vdir, lf.xyz, rough, f0));
+                        spec += l.color * (lf.w * ndl * sh * spec_light(l, p, n, vdir, lf.xyz, rough, f0));
                     }
                 }
                 float3 cd = float3(0.0);
@@ -371,7 +371,7 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                         float vis = ray_vis(l, p, ng, normalize(tp - p), 1e5);
                         cd = e * (vis * wt);
                         if (f0 > 0.0) {
-                            cs = e * (vis * wt * spec_ggx(n, vdir, ld, rough, f0));
+                            cs = e * (vis * wt * spec_light(l, p, n, vdir, ld, rough, f0));
                         }
                     }
                     if (mode != 2u) {
@@ -570,7 +570,7 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                         slots += u * ms;
                         if (f0 > 0.0) {
                             float3 ldir = light_falloff(l, p).xyz;
-                            float3 sg = u * spec_ggx(n, vdir, ldir, rough, f0);
+                            float3 sg = u * spec_light(l, p, n, vdir, ldir, rough, f0);
                             float sv = ms;
                             if (smw <= 0.0 && lum(sg) > 0.002) {
                                 sv = ray_vis(l, p, ng, ldir, 1e5);
@@ -601,7 +601,7 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                                 continue;
                             }
                             float3 u = l.color * (lf.w * ndl);
-                            float3 sg = u * spec_ggx(n, vdir, lf.xyz, rough, f0);
+                            float3 sg = u * spec_light(l, p, n, vdir, lf.xyz, rough, f0);
                             if (lum(sg) < 0.002) {
                                 continue;
                             }

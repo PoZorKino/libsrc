@@ -643,3 +643,13 @@ float spec_ggx(float3 n, float3 v, float3 l, float rough, float f0) {
     float fr = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
     return dist * vis * fr * PI;
 }
+
+float spec_light(Light l, float3 p, float3 n, float3 v, float3 ld, float rough, float f0) {
+    if (l.kind == KIND_SUN) {
+        return spec_ggx(n, v, ld, rough, f0);
+    }
+    float a = rough * rough;
+    float ap = saturate(a + frame.shadow_params.x / (2.0 * max(length(l.pos - p), 1.0)));
+    float norm = (a / ap) * (a / ap);
+    return spec_ggx(n, v, ld, sqrt(ap), f0) * norm;
+}
