@@ -225,6 +225,7 @@ pub struct Renderer {
     sets0: [vk::DescriptorSet; 2],
     set1: vk::DescriptorSet,
     p_shadow: vk::Pipeline,
+    p_shadow_alpha: vk::Pipeline,
     p_gbuffer: vk::Pipeline,
     p_inject: vk::Pipeline,
     p_integrate: vk::Pipeline,
@@ -884,6 +885,21 @@ impl Renderer {
                 clamp: true,
             },
         )?;
+        let p_shadow_alpha = gfx_pipeline(
+            &ctx,
+            layout,
+            &Gfx {
+                vs: (m_s, c"vs_alpha"),
+                fs: Some((m_s, c"fs_alpha")),
+                colors: &[],
+                depth: Some(DEPTH_FMT),
+                compare: vk::CompareOp::LESS_OR_EQUAL,
+                depth_write: true,
+                vertex: true,
+                bias: true,
+                clamp: true,
+            },
+        )?;
         let p_gbuffer = gfx_pipeline(
             &ctx,
             layout,
@@ -1128,6 +1144,7 @@ impl Renderer {
             sets0,
             set1,
             p_shadow,
+            p_shadow_alpha,
             p_gbuffer,
             p_inject,
             p_integrate,
@@ -1639,12 +1656,16 @@ impl Renderer {
                 d.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: *res as f32, height: *res as f32, min_depth: 0.0, max_depth: 1.0 }]);
                 d.cmd_set_scissor(cmd, 0, &[area]);
                 d.cmd_set_depth_bias(cmd, 1.0, 0.00002, 1.0);
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.p_shadow);
-                for dr in &self.draws {
-                    if dr.2[2] & (crate::world::MAT_TRANSLUCENT | crate::world::MAT_SKYBOX) == 0 {
+                for alpha in [false, true] {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, if alpha { self.p_shadow_alpha } else { self.p_shadow });
+                    for dr in &self.draws {
+                        if dr.2[2] & (crate::world::MAT_TRANSLUCENT | crate::world::MAT_SKYBOX) != 0 || (dr.2[2] & crate::world::MAT_ALPHATEST != 0) != alpha {
+                            continue;
+                        }
                         let mut spc = [0u8; 80];
                         spc[..64].copy_from_slice(bytemuck::bytes_of(m));
                         spc[64..68].copy_from_slice(&dr.2[3].to_le_bytes());
+                        spc[68..72].copy_from_slice(&dr.2[0].to_le_bytes());
                         d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE, 0, &spc);
                         d.cmd_draw_indexed(cmd, dr.1, 1, dr.0, 0, 0);
                     }
@@ -2306,7 +2327,7 @@ impl Renderer {
         unsafe {
             let d = &ctx.device;
             let _ = d.device_wait_idle();
-            for p in [self.p_atrous, self.p_composite, self.p_shadow, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap, self.p_skybake, self.p_delta] {
+            for p in [self.p_atrous, self.p_composite, self.p_shadow, self.p_shadow_alpha, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap, self.p_skybake, self.p_delta] {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
