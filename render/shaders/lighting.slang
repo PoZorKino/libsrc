@@ -568,8 +568,14 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                             continue;
                         }
                         slots += u * ms;
-                        if (f0 > 0.0 && ms > 0.0) {
-                            spec += u * ms * spec_ggx(n, vdir, light_falloff(l, p).xyz, rough, f0);
+                        if (f0 > 0.0) {
+                            float3 ldir = light_falloff(l, p).xyz;
+                            float3 sg = u * spec_ggx(n, vdir, ldir, rough, f0);
+                            float sv = ms;
+                            if (smw <= 0.0 && lum(sg) > 0.002) {
+                                sv = ray_vis(l, p, ng, ldir, 1e5);
+                            }
+                            spec += sg * sv;
                         }
                         if (j < 3u) {
                             dbg[j] = ms;
@@ -595,14 +601,19 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                                 continue;
                             }
                             float3 u = l.color * (lf.w * ndl);
-                            if (lum(u) < 0.03) {
+                            float3 sg = u * spec_ggx(n, vdir, lf.xyz, rough, f0);
+                            if (lum(sg) < 0.002) {
                                 continue;
                             }
                             float vis = smoothstep(0.0, 0.08, dot(ng, lf.xyz));
-                            if (vis > 0.0 && l.shadow >= 0 && (frame.counts.w & 2u) != 0u) {
-                                vis *= shadow_hard(l, p + ng * 2.0);
+                            if (vis > 0.0) {
+                                if (l.shadow >= 0 && (frame.counts.w & 2u) != 0u) {
+                                    vis *= shadow_hard(l, p + ng * 2.0);
+                                } else {
+                                    vis *= ray_vis(l, p, ng, lf.xyz, 1e5);
+                                }
                             }
-                            spec += u * (vis * spec_ggx(n, vdir, lf.xyz, rough, f0));
+                            spec += sg * vis;
                         }
                     }
                     float2 ts = 1.0 / lsz;
