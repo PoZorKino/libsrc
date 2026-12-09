@@ -1496,6 +1496,8 @@ impl Renderer {
         let mut passes: Vec<(vk::ImageView, vk::Image, u32, Mat4, u32, bool)> = Vec::new();
         let mut splits = [1e9f32; 4];
         let mut sun_dir = Vec3::NEG_Z;
+        let mut shadow_budget = 12u32;
+        let mut deferred: Vec<usize> = Vec::new();
         for (i, l) in self.lights.iter().enumerate() {
             let near = 2.0f32;
             let far = l.range.max(8.0);
@@ -1505,12 +1507,20 @@ impl Renderer {
                     let m = Self::spot_matrix(l);
                     layer_mats[k as usize] = m;
                     if self.dirty[i] {
-                        passes.push((self.shadow2d_views[k as usize], self.shadow2d.image, k, m, SHADOW_RES, false));
+                        if shadow_budget > 0 {
+                            shadow_budget -= 1;
+                            passes.push((self.shadow2d_views[k as usize], self.shadow2d.image, k, m, SHADOW_RES, false));
+                        } else {
+                            deferred.push(i);
+                        }
                     }
                     (k as i32, l.kind)
                 }
                 (Slot::Cube(k), _) => {
-                    if self.dirty[i] {
+                    if self.dirty[i] && shadow_budget == 0 {
+                        deferred.push(i);
+                    } else if self.dirty[i] {
+                        shadow_budget -= 1;
                         for (f, m) in Self::cube_faces(l.pos, near, far).iter().enumerate() {
                             let layer = k * 6 + f as u32;
                             passes.push((self.cube_views[layer as usize], self.cube.image, layer, *m, self.cube.extent.width, true));
@@ -1559,6 +1569,9 @@ impl Renderer {
         self.sky_dirty = false;
         for dflag in self.dirty.iter_mut() {
             *dflag = false;
+        }
+        for i in deferred {
+            self.dirty[i] = true;
         }
         if !gpu_lights.is_empty() {
             self.light_buf.write(0, &gpu_lights);
