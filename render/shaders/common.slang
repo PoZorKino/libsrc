@@ -399,12 +399,12 @@ float shadow_soft(Light l, float3 p, float3 n, float noise) {
         return 1.0;
     }
     if (l.kind == KIND_SUN) {
-        return shadow_sun_soft(l, p, n, noise);
+        return shadow_sun_soft(l, p, n, 0.0);
     }
     if (l.kind == KIND_SPOT && l.cone.y > 0.05) {
-        return shadow_spot_soft(l, p, n, noise);
+        return shadow_spot_soft(l, p, n, 0.0);
     }
-    return shadow_cube_soft(l, p, n, noise);
+    return shadow_cube_soft(l, p, n, 0.0);
 }
 
 float shadow_hard(Light l, float3 p) {
