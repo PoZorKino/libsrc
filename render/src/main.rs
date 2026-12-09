@@ -254,6 +254,59 @@ fn run_shot(a: &Args) -> Result<()> {
         }
     }
     let mut phys_mats: Option<Vec<glam::Mat4>> = None;
+    if std::env::var("SRCRENDER_MOVETEST").is_ok() {
+        let mut ph = phys::Physics::new(&w);
+        if a.cam.is_some() {
+            ph.teleport(cam.pos);
+        }
+        let base = phys::Input { yaw: cam.yaw, pitch: 0.0, ..Default::default() };
+        let run = |ph: &mut phys::Physics, n: i32, f: &mut dyn FnMut(i32, &mut phys::Input)| {
+            let mut peak = f32::MIN;
+            for k in 0..n {
+                let mut i = base;
+                f(k, &mut i);
+                ph.step(1.0 / 60.0, &i);
+                peak = peak.max(ph.player.feet().z);
+            }
+            peak
+        };
+        run(&mut ph, 90, &mut |_, _| {});
+        let z0 = ph.player.feet().z;
+        eprintln!("ground z {:.2} on_ground {}", z0, ph.player.on_ground);
+        let pk = run(&mut ph, 90, &mut |k, i| i.jump = k < 2);
+        eprintln!("jump height {:.2}", pk - z0);
+        let pk = run(&mut ph, 90, &mut |k, i| {
+            i.jump = k < 2;
+            i.crouch = k > 3;
+        });
+        eprintln!("crouch jump feet height {:.2}", pk - z0);
+        run(&mut ph, 60, &mut |_, _| {});
+        run(&mut ph, 120, &mut |_, i| i.fwd = 1.0);
+        eprintln!("walk speed {:.1}", glam::Vec2::new(ph.player.vel.x, ph.player.vel.y).length());
+        run(&mut ph, 120, &mut |_, i| {
+            i.fwd = 1.0;
+            i.crouch = true;
+        });
+        eprintln!("crouch speed {:.1} crouched {}", glam::Vec2::new(ph.player.vel.x, ph.player.vel.y).length(), ph.player.crouched);
+        run(&mut ph, 60, &mut |_, _| {});
+        let mut yaw = cam.yaw;
+        let mut best = 0.0f32;
+        for k in 0..360 {
+            let mut i = base;
+            if k < 30 {
+                i.fwd = 1.0;
+            } else {
+                yaw += 3.0;
+                i.right = -1.0;
+                i.jump = ph.player.on_ground;
+            }
+            i.yaw = yaw;
+            ph.step(1.0 / 60.0, &i);
+            best = best.max(glam::Vec2::new(ph.player.vel.x, ph.player.vel.y).length());
+        }
+        eprintln!("strafe bhop top speed {:.1}", best);
+        return Ok(());
+    }
     if let Ok(t) = std::env::var("SRCRENDER_PHYSTEST") {
         let mut ph = phys::Physics::new(&w);
         if a.cam.is_some() {

@@ -1,13 +1,34 @@
 use crate::world::{ObjKind, World};
 use glam::{Mat4, Quat, Vec3};
-use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
 use rapier3d::prelude::*;
 
-const TICK: f32 = 1.0 / 66.0;
-const STAND_H: f32 = 36.0;
-const CROUCH_H: f32 = 18.0;
-const HALF_W: f32 = 15.5;
+const TICK: f32 = 1.0 / 60.0;
+const HULL_W: f32 = 16.0;
+const STAND_HULL: f32 = 72.0;
+const DUCK_HULL: f32 = 36.0;
+const VIEW_STAND: f32 = 64.0;
+const VIEW_DUCK: f32 = 28.0;
 const GRAVITY: f32 = 600.0;
+const MAXSPEED: f32 = 175.0;
+const MOVE_SPEED: f32 = 450.0;
+const ACCELERATE: f32 = 10.0;
+const AIR_ACCELERATE: f32 = 5.0;
+const AIR_WISH_CAP: f32 = 60.0;
+const FRICTION: f32 = 4.0;
+const EDGE_FRICTION: f32 = 2.0;
+const STOPSPEED: f32 = 100.0;
+const STEPSIZE: f32 = 18.0;
+const MAXVELOCITY: f32 = 3500.0;
+const NORMAL_MAXSPEED: f32 = 320.0;
+const CRITICAL_SLOPE: f32 = 0.7;
+const NON_JUMP_VELOCITY: f32 = 140.0;
+const DIST_EPSILON: f32 = 0.03125;
+const COORD_RESOLUTION: f32 = 1.0 / 32.0;
+const JUMP_HEIGHT: f32 = 45.0;
+const DUCK_TIME: i32 = 1000;
+const TIME_TO_DUCK: i32 = 400;
+const TIME_TO_UNDUCK: i32 = 200;
+const MAX_CLIP_PLANES: usize = 5;
 const PICKUP_MASS: f32 = 35.0;
 
 const G_WORLD: Group = Group::GROUP_1;
@@ -54,20 +75,91 @@ pub struct Player {
     pub on_ground: bool,
     pub crouched: bool,
     pub noclip: bool,
+    origin: Vec3,
+    view_z: f32,
+    ducking: bool,
+    ducked: bool,
+    duck_ms: i32,
+    air_duck: bool,
+    old_jump: bool,
+    old_duck: bool,
+    surface_friction: f32,
+    prev_ground_n: Vec3,
 }
 
 impl Player {
-    pub fn half_h(&self) -> f32 {
+    fn new(feet: Vec3) -> Player {
+        let mut p = Player {
+            center: Vec3::ZERO,
+            vel: Vec3::ZERO,
+            on_ground: false,
+            crouched: false,
+            noclip: false,
+            origin: feet,
+            view_z: VIEW_STAND,
+            ducking: false,
+            ducked: false,
+            duck_ms: 0,
+            air_duck: false,
+            old_jump: false,
+            old_duck: false,
+            surface_friction: 1.0,
+            prev_ground_n: Vec3::Z,
+        };
+        p.sync();
+        p
+    }
+    fn hull(&self) -> f32 {
         if self.crouched {
-            CROUCH_H
+            DUCK_HULL
         } else {
-            STAND_H
+            STAND_HULL
         }
     }
-    pub fn eye(&self) -> Vec3 {
-        let feet = self.center.z - self.half_h();
-        Vec3::new(self.center.x, self.center.y, feet + if self.crouched { 28.0 } else { 64.0 })
+    fn sync(&mut self) {
+        self.center = self.origin + Vec3::Z * (self.hull() * 0.5);
     }
+    pub fn half_h(&self) -> f32 {
+        self.hull() * 0.5
+    }
+    pub fn eye(&self) -> Vec3 {
+        self.origin + Vec3::Z * self.view_z
+    }
+    pub fn feet(&self) -> Vec3 {
+        self.origin
+    }
+}
+
+struct Tr {
+    frac: f32,
+    end: Vec3,
+    n: Vec3,
+    startsolid: bool,
+    allsolid: bool,
+    hit: Option<ColliderHandle>,
+}
+
+fn simple_spline(v: f32) -> f32 {
+    let s = v * v;
+    3.0 * s - 2.0 * s * v
+}
+
+fn frac_ducked(ms: i32) -> f32 {
+    (ms as f32 / TIME_TO_DUCK as f32).clamp(0.0, 1.0)
+}
+
+fn frac_unducked(ms: i32) -> f32 {
+    (ms as f32 / TIME_TO_UNDUCK as f32).clamp(0.0, 1.0)
+}
+
+fn clip_velocity(v: Vec3, n: Vec3, overbounce: f32) -> Vec3 {
+    let backoff = v.dot(n) * overbounce;
+    let mut out = v - n * backoff;
+    let adjust = out.dot(n);
+    if adjust < 0.0 {
+        out -= n * adjust;
+    }
+    out
 }
 
 struct ObjState {
@@ -90,8 +182,7 @@ pub struct Physics {
     held: Option<usize>,
     hold_dist: f32,
     acc: f32,
-    kcc: KinematicCharacterController,
-    jump_latch: bool,
+    touched: Vec<ColliderHandle>,
 }
 
 fn angle_vectors(yaw: f32, pitch: f32) -> (Vec3, Vec3) {
@@ -149,38 +240,14 @@ impl Physics {
             objs.push(ObjState { body, kind: o.kind, origin: o.origin, rot0: o.rot, init_inv: init.inverse(), center_local, open: 0.0, target: 0.0, sign: 1.0, mass: o.mass });
         }
         eprintln!("physics: {} hulls, {} disp tris, {} objects", nh, world.col_tris.len(), objs.len());
-        let feet = world.spawn.0 - Vec3::new(0.0, 0.0, 64.0);
-        let kcc = KinematicCharacterController {
-            up: Vector::Z,
-            offset: CharacterLength::Absolute(0.25),
-            slide: true,
-            autostep: Some(CharacterAutostep { max_height: CharacterLength::Absolute(18.0), min_width: CharacterLength::Absolute(2.0), include_dynamic_bodies: false }),
-            max_slope_climb_angle: 45.57f32.to_radians(),
-            min_slope_slide_angle: 45.57f32.to_radians(),
-            snap_to_ground: Some(CharacterLength::Absolute(6.0)),
-            ..Default::default()
-        };
-        Physics {
-            pw,
-            objs,
-            player: Player { center: feet + Vec3::new(0.0, 0.0, STAND_H + 1.0), vel: Vec3::ZERO, on_ground: false, crouched: false, noclip: false },
-            held: None,
-            hold_dist: 60.0,
-            acc: 0.0,
-            kcc,
-            jump_latch: false,
-        }
+        let feet = world.spawn.0 - Vec3::new(0.0, 0.0, VIEW_STAND);
+        Physics { pw, objs, player: Player::new(feet + Vec3::Z), held: None, hold_dist: 60.0, acc: 0.0, touched: Vec::new() }
     }
 
     pub fn teleport(&mut self, eye: Vec3) {
-        let hh = self.player.half_h();
-        let feet = eye.z - if self.player.crouched { 28.0 } else { 64.0 };
-        self.player.center = Vec3::new(eye.x, eye.y, feet + hh);
+        self.player.origin = eye - Vec3::Z * self.player.view_z;
         self.player.vel = Vec3::ZERO;
-    }
-
-    fn shape(&self) -> Cuboid {
-        Cuboid::new(Vector::new(HALF_W, HALF_W, self.player.half_h()))
+        self.player.sync();
     }
 
     fn player_filter<'a>(&self) -> QueryFilter<'a> {
@@ -191,104 +258,542 @@ impl Physics {
         f
     }
 
+    fn trace_hull(&self, start: Vec3, end: Vec3, ducked: bool) -> Tr {
+        let h = if ducked { DUCK_HULL } else { STAND_HULL };
+        let shape = Cuboid::new(Vector::new(HULL_W, HULL_W, h * 0.5));
+        let off = Vec3::Z * (h * 0.5);
+        let qp = self.pw.query_pipeline_with_filter(self.player_filter());
+        let pose = Pose::from_translation(rv(start + off));
+        let startsolid = qp.intersect_shape(pose, &shape).next().is_some();
+        let d = end - start;
+        let len = d.length();
+        if len < 1e-6 {
+            return Tr { frac: if startsolid { 0.0 } else { 1.0 }, end: start, n: Vec3::ZERO, startsolid, allsolid: startsolid, hit: None };
+        }
+        let opts = rapier3d::parry::query::ShapeCastOptions { max_time_of_impact: 1.0, target_distance: 0.0, stop_at_penetration: false, compute_impact_geometry_on_penetration: true };
+        match qp.cast_shape(&pose, rv(d), &shape, opts) {
+            None => Tr { frac: 1.0, end, n: Vec3::ZERO, startsolid, allsolid: false, hit: None },
+            Some((ch, hit)) => {
+                let toi = hit.time_of_impact;
+                let frac = (toi - DIST_EPSILON / len).clamp(0.0, 1.0);
+                let mut n = gv(hit.normal1).normalize_or_zero();
+                if n.dot(d) > 0.0 {
+                    n = -n;
+                }
+                Tr { frac, end: start + d * frac, n, startsolid, allsolid: startsolid && toi <= 0.0, hit: Some(ch) }
+            }
+        }
+    }
+
+    fn trace(&self, start: Vec3, end: Vec3) -> Tr {
+        self.trace_hull(start, end, self.player.crouched)
+    }
+
+    fn check_stuck(&mut self) {
+        let o = self.player.origin;
+        if !self.trace(o, o).startsolid {
+            return;
+        }
+        let offs = [Vec3::Z, Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, -Vec3::Z];
+        for step in 1..=36 {
+            for d in offs {
+                let t = o + d * step as f32;
+                if !self.trace(t, t).startsolid {
+                    self.player.origin = t;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn try_player_move(&mut self) -> u32 {
+        let mut planes: Vec<Vec3> = Vec::new();
+        let primal = self.player.vel;
+        let mut original = self.player.vel;
+        let mut time_left = TICK;
+        let mut all_fraction = 0.0;
+        let mut blocked = 0u32;
+        for _ in 0..4 {
+            if self.player.vel.length() == 0.0 {
+                break;
+            }
+            let end = self.player.origin + self.player.vel * time_left;
+            let pm = self.trace(self.player.origin, end);
+            all_fraction += pm.frac;
+            if pm.allsolid {
+                self.player.vel = Vec3::ZERO;
+                return 4;
+            }
+            if pm.frac > 0.0 {
+                self.player.origin = pm.end;
+                original = self.player.vel;
+                planes.clear();
+            }
+            if pm.frac == 1.0 {
+                break;
+            }
+            if let Some(h) = pm.hit {
+                self.touched.push(h);
+            }
+            if pm.n.z > CRITICAL_SLOPE {
+                blocked |= 1;
+            }
+            if pm.n.z == 0.0 {
+                blocked |= 2;
+            }
+            time_left -= time_left * pm.frac;
+            if planes.len() >= MAX_CLIP_PLANES {
+                self.player.vel = Vec3::ZERO;
+                break;
+            }
+            planes.push(pm.n);
+            if planes.len() == 1 && !self.player.on_ground {
+                let nv = clip_velocity(original, planes[0], 1.0);
+                self.player.vel = nv;
+                original = nv;
+            } else {
+                let mut ok = None;
+                for i in 0..planes.len() {
+                    let v = clip_velocity(original, planes[i], 1.0);
+                    if (0..planes.len()).all(|j| j == i || v.dot(planes[j]) >= 0.0) {
+                        ok = Some(v);
+                        break;
+                    }
+                }
+                match ok {
+                    Some(v) => self.player.vel = v,
+                    None => {
+                        if planes.len() != 2 {
+                            self.player.vel = Vec3::ZERO;
+                            break;
+                        }
+                        let dir = planes[0].cross(planes[1]).normalize_or_zero();
+                        self.player.vel = dir * dir.dot(self.player.vel);
+                    }
+                }
+                if self.player.vel.dot(primal) <= 0.0 {
+                    self.player.vel = Vec3::ZERO;
+                    break;
+                }
+            }
+        }
+        if all_fraction == 0.0 {
+            self.player.vel = Vec3::ZERO;
+        }
+        blocked
+    }
+
+    fn accelerate(&mut self, wishdir: Vec3, wishspeed: f32, accel: f32) {
+        let add = wishspeed - self.player.vel.dot(wishdir);
+        if add <= 0.0 {
+            return;
+        }
+        let a = (accel * TICK * wishspeed * self.player.surface_friction).min(add);
+        self.player.vel += wishdir * a;
+    }
+
+    fn air_accelerate(&mut self, wishdir: Vec3, wishspeed: f32, accel: f32) {
+        let wishspd = wishspeed.min(AIR_WISH_CAP);
+        let add = wishspd - self.player.vel.dot(wishdir);
+        if add <= 0.0 {
+            return;
+        }
+        let a = (accel * wishspeed * TICK * self.player.surface_friction).min(add);
+        self.player.vel += wishdir * a;
+    }
+
+    fn friction(&mut self) {
+        let speed = self.player.vel.length();
+        if speed < 0.1 {
+            return;
+        }
+        let mut drop = 0.0;
+        if self.player.on_ground {
+            let mut friction = FRICTION * self.player.surface_friction;
+            let dir = Vec3::new(self.player.vel.x, self.player.vel.y, 0.0).normalize_or_zero();
+            let start = self.player.origin + dir * 16.0 + Vec3::Z;
+            let stop = start - Vec3::Z * 49.0;
+            if self.trace_hull(start, stop, self.player.crouched).frac == 1.0 {
+                friction *= EDGE_FRICTION;
+            }
+            let control = if speed < STOPSPEED { STOPSPEED } else { speed };
+            drop += control * friction * TICK;
+        }
+        let ns = (speed - drop).max(0.0);
+        if ns != speed {
+            self.player.vel *= ns / speed;
+        }
+    }
+
+    fn check_velocity(&mut self) {
+        let v = &mut self.player.vel;
+        for c in [&mut v.x, &mut v.y, &mut v.z] {
+            if !c.is_finite() {
+                *c = 0.0;
+            }
+            *c = c.clamp(-MAXVELOCITY, MAXVELOCITY);
+        }
+    }
+
+    fn stay_on_ground(&mut self) {
+        let o = self.player.origin;
+        let up = self.trace(o, o + Vec3::Z);
+        let start = up.end;
+        let tr = self.trace(start, o - Vec3::Z * STEPSIZE);
+        if tr.frac > 0.0 && tr.frac < 1.0 && !tr.startsolid && tr.n.z >= CRITICAL_SLOPE {
+            let delta = tr.end.z - o.z;
+            if delta.abs() > 0.5 * COORD_RESOLUTION {
+                self.player.origin = tr.end;
+            }
+        }
+    }
+
+    fn step_move(&mut self, dest: Vec3) {
+        let _ = dest;
+        let pos = self.player.origin;
+        let vel = self.player.vel;
+        self.try_player_move();
+        let down_pos = self.player.origin;
+        let down_vel = self.player.vel;
+        self.player.origin = pos;
+        self.player.vel = vel;
+        let up = self.trace(pos, pos + Vec3::Z * (STEPSIZE + DIST_EPSILON));
+        if !up.startsolid && !up.allsolid {
+            self.player.origin = up.end;
+        }
+        self.try_player_move();
+        let o = self.player.origin;
+        let down = self.trace(o, o - Vec3::Z * (STEPSIZE + DIST_EPSILON));
+        if down.n.z < CRITICAL_SLOPE {
+            self.player.origin = down_pos;
+            self.player.vel = down_vel;
+            return;
+        }
+        if !down.startsolid && !down.allsolid {
+            self.player.origin = down.end;
+        }
+        let up_pos = self.player.origin;
+        if (down_pos - pos).length_squared() > (up_pos - pos).length_squared() {
+            self.player.origin = down_pos;
+            self.player.vel = down_vel;
+        } else {
+            self.player.vel.z = down_vel.z;
+        }
+    }
+
+    fn wish(&self, inp: &Input, ground: bool) -> (Vec3, Vec3, f32) {
+        let (mut fwd, right) = angle_vectors(inp.yaw, inp.pitch);
+        let mut right = Vec3::new(right.x, right.y, 0.0);
+        if ground || (fwd.z < 0.5 && fwd.z > -0.5) {
+            fwd = Vec3::new(fwd.x, fwd.y, 0.0).normalize_or_zero();
+        } else {
+            fwd.z = 0.0;
+        }
+        right = right.normalize_or_zero();
+        let mut fmove = inp.fwd * MOVE_SPEED;
+        let mut smove = inp.right * MOVE_SPEED;
+        let mag = (fmove * fmove + smove * smove).sqrt();
+        if mag > MAXSPEED {
+            fmove *= MAXSPEED / mag;
+            smove *= MAXSPEED / mag;
+        }
+        if self.player.crouched && self.player.on_ground {
+            fmove *= 1.0 / 3.0;
+            smove *= 1.0 / 3.0;
+        }
+        let mut wishvel = fwd * fmove + right * smove;
+        wishvel.z = 0.0;
+        let mut wishdir = wishvel;
+        let mut wishspeed = wishdir.length();
+        if wishspeed > 0.0 {
+            wishdir /= wishspeed;
+        }
+        if wishspeed > MAXSPEED {
+            wishvel *= MAXSPEED / wishspeed;
+            wishspeed = MAXSPEED;
+        }
+        (wishvel, wishdir, wishspeed)
+    }
+
+    fn walk_move(&mut self, inp: &Input) {
+        let (_, wishdir, wishspeed) = self.wish(inp, true);
+        self.accelerate(wishdir, wishspeed, ACCELERATE);
+        if self.player.vel.length() < 1.0 {
+            self.player.vel = Vec3::ZERO;
+            return;
+        }
+        let dest = self.player.origin + self.player.vel * TICK;
+        let pm = self.trace(self.player.origin, dest);
+        if pm.frac == 1.0 {
+            self.player.origin = pm.end;
+            self.stay_on_ground();
+            return;
+        }
+        if let Some(h) = pm.hit {
+            self.touched.push(h);
+        }
+        if pm.n.z > CRITICAL_SLOPE {
+            let speed = self.player.vel.length();
+            let wd = self.player.vel / speed;
+            let tr = wd.cross(pm.n);
+            let tf = pm.n.cross(tr).normalize_or_zero();
+            let end = self.player.origin + (self.player.vel * pm.frac + tf * (1.0 - pm.frac) * speed) * TICK;
+            if !self.trace(end, end).startsolid {
+                self.player.origin = end;
+            } else {
+                self.step_move(dest);
+            }
+        } else {
+            self.step_move(dest);
+        }
+        self.stay_on_ground();
+    }
+
+    fn air_move(&mut self, inp: &Input) {
+        let (_, wishdir, wishspeed) = self.wish(inp, false);
+        self.air_accelerate(wishdir, wishspeed, AIR_ACCELERATE);
+        self.try_player_move();
+    }
+
+    fn categorize_position(&mut self) {
+        self.player.surface_friction = 1.0;
+        let o = self.player.origin;
+        let mut point = o - Vec3::Z * 2.0;
+        let normal_vel = self.player.vel.z;
+        let moving_up_rapidly = normal_vel > NON_JUMP_VELOCITY;
+        let mut move_to_end = false;
+        if self.player.on_ground {
+            move_to_end = true;
+            point -= Vec3::Z * STEPSIZE;
+        }
+        if moving_up_rapidly {
+            self.player.on_ground = false;
+            return;
+        }
+        let pm = self.trace(o, point);
+        let did_hit = pm.frac < 1.0;
+        let speed = self.player.vel.length();
+        let mut ramp_launch = false;
+        if self.player.on_ground && speed > NORMAL_MAXSPEED && (self.player.prev_ground_n.dot(pm.n) < 1.0 || !did_hit) {
+            let vel_cross_up = (self.player.vel / speed).cross(Vec3::Z);
+            let nn = pm.n.cross(self.player.prev_ground_n);
+            let prev2d = Vec3::new(self.player.prev_ground_n.x, self.player.prev_ground_n.y, 0.0).length_squared();
+            if vel_cross_up.dot(nn) > 1e-3 || (prev2d > 0.0 && !did_hit) {
+                ramp_launch = true;
+                let tr = self.player.vel.cross(self.player.prev_ground_n);
+                let tf = self.player.prev_ground_n.cross(tr).normalize_or_zero();
+                self.player.vel = tf * speed;
+            }
+        }
+        if !did_hit || pm.n.z < CRITICAL_SLOPE || ramp_launch {
+            self.player.on_ground = false;
+            if normal_vel > 0.0 && !self.player.noclip {
+                self.player.surface_friction = 0.25;
+            }
+            move_to_end = false;
+        } else {
+            self.player.on_ground = true;
+        }
+        if move_to_end && !pm.startsolid && pm.frac > 0.0 && pm.frac < 1.0 {
+            self.player.origin = pm.end;
+        }
+        if self.player.on_ground && did_hit {
+            self.player.prev_ground_n = pm.n;
+        }
+    }
+
+    fn check_jump(&mut self) {
+        if !self.player.on_ground {
+            self.player.old_jump = true;
+            return;
+        }
+        if self.player.old_jump {
+            return;
+        }
+        self.player.on_ground = false;
+        let mul = (2.0 * GRAVITY * JUMP_HEIGHT).sqrt();
+        if self.player.ducking || self.player.crouched {
+            self.player.vel.z = mul;
+        } else {
+            self.player.vel.z += mul;
+        }
+        self.player.vel.z -= GRAVITY * 0.5 * TICK;
+        self.check_velocity();
+        self.player.old_jump = true;
+    }
+
+    fn set_duck_view(&mut self, frac: f32) {
+        let mut duck_view = VIEW_DUCK;
+        let mut stand_view = VIEW_STAND;
+        let in_air = !self.player.on_ground;
+        if in_air && self.player.ducking && !self.player.air_duck {
+            self.player.air_duck = true;
+        }
+        let delta = STAND_HULL - DUCK_HULL;
+        if self.player.air_duck && (self.player.crouched || self.player.ducking) && !self.player.ducked && in_air {
+            duck_view += delta;
+        } else if self.player.air_duck && (self.player.crouched || self.player.ducking || self.player.ducked) && in_air {
+            stand_view -= delta;
+        }
+        self.player.view_z = duck_view * frac + stand_view * (1.0 - frac);
+    }
+
+    fn fix_crouch_stuck(&mut self) {
+        let o = self.player.origin;
+        if !self.trace(o, o).startsolid {
+            return;
+        }
+        for i in 1..=36 {
+            let t = o + Vec3::Z * i as f32;
+            if !self.trace(t, t).startsolid {
+                self.player.origin = t;
+                return;
+            }
+        }
+    }
+
+    fn finish_duck(&mut self) {
+        let was = self.player.crouched;
+        self.player.crouched = true;
+        self.player.ducked = true;
+        self.player.ducking = false;
+        self.player.view_z = VIEW_DUCK;
+        if !self.player.on_ground && !was {
+            self.player.origin.z += STAND_HULL - DUCK_HULL;
+        }
+        self.fix_crouch_stuck();
+        self.categorize_position();
+    }
+
+    fn unduck_origin(&self) -> Vec3 {
+        let mut o = self.player.origin;
+        if !self.player.on_ground && self.player.ducked {
+            o.z -= STAND_HULL - DUCK_HULL;
+        }
+        o
+    }
+
+    fn can_unduck(&self) -> bool {
+        let to = self.unduck_origin();
+        let tr = self.trace_hull(self.player.origin, to, false);
+        !tr.startsolid && tr.frac == 1.0 && !self.trace_hull(to, to, false).startsolid
+    }
+
+    fn finish_unduck(&mut self) {
+        self.player.origin = self.unduck_origin();
+        self.player.air_duck = false;
+        self.player.ducked = false;
+        self.player.crouched = false;
+        self.player.ducking = false;
+        self.player.view_z = VIEW_STAND;
+        self.player.duck_ms = 0;
+        self.categorize_position();
+    }
+
+    fn duck(&mut self, inp: &Input) {
+        let pressed = inp.crouch && !self.player.old_duck;
+        let released = !inp.crouch && self.player.old_duck;
+        self.player.old_duck = inp.crouch;
+        let in_air = !self.player.on_ground;
+        let in_duck = self.player.crouched;
+        if !(inp.crouch || self.player.ducking || in_duck) {
+            if (self.player.view_z - VIEW_STAND).abs() > 0.1 {
+                self.set_duck_view(0.0);
+            }
+            return;
+        }
+        if inp.crouch {
+            if pressed && !in_duck {
+                self.player.duck_ms = DUCK_TIME;
+                self.player.ducking = true;
+                self.player.air_duck = in_air;
+            }
+            if self.player.ducking {
+                let ms = (DUCK_TIME - self.player.duck_ms).max(0);
+                if ms > TIME_TO_DUCK || in_duck || in_air {
+                    self.finish_duck();
+                } else {
+                    self.set_duck_view(simple_spline(frac_ducked(ms)));
+                }
+            }
+            return;
+        }
+        if released {
+            if in_duck {
+                self.player.duck_ms = DUCK_TIME;
+            } else if self.player.ducking && !self.player.ducked {
+                let elapsed = DUCK_TIME - self.player.duck_ms;
+                let rem = (frac_ducked(elapsed) * TIME_TO_UNDUCK as f32) as i32;
+                self.player.duck_ms = DUCK_TIME - TIME_TO_UNDUCK + rem;
+            }
+        }
+        if self.can_unduck() {
+            if self.player.ducking || self.player.ducked {
+                let ms = (DUCK_TIME - self.player.duck_ms).max(0);
+                if ms > TIME_TO_UNDUCK || in_air {
+                    self.finish_unduck();
+                } else {
+                    self.set_duck_view(simple_spline(1.0 - frac_unducked(ms)));
+                    self.player.ducking = true;
+                }
+            }
+        } else if self.player.duck_ms != DUCK_TIME {
+            self.set_duck_view(1.0);
+            self.player.duck_ms = DUCK_TIME;
+            self.player.ducked = true;
+            self.player.ducking = false;
+            self.player.crouched = true;
+        } else {
+            let ms = (DUCK_TIME - self.player.duck_ms).max(0);
+            if ms <= TIME_TO_UNDUCK {
+                self.set_duck_view(simple_spline(1.0 - frac_unducked(ms)));
+                self.player.ducking = true;
+            }
+        }
+    }
+
     fn move_player(&mut self, inp: &Input) {
         let (fwd, right) = angle_vectors(inp.yaw, inp.pitch);
         if self.player.noclip {
             let speed = if inp.sprint { 1600.0 } else { 600.0 };
-            let up = right.cross(fwd);
             let d = fwd * inp.fwd + right * inp.right + Vec3::Z * inp.up;
-            self.player.center += d * speed * TICK;
-            let _ = up;
+            self.player.origin += d * speed * TICK;
             self.player.vel = Vec3::ZERO;
+            self.player.sync();
             return;
         }
-        let want_crouch = inp.crouch;
-        if want_crouch && !self.player.crouched {
-            self.player.crouched = true;
-            self.player.center.z -= STAND_H - CROUCH_H;
-        } else if !want_crouch && self.player.crouched {
-            let probe = Cuboid::new(Vector::new(HALF_W, HALF_W, CROUCH_H));
-            let qp = self.pw.query_pipeline_with_filter(self.player_filter());
-            let pose = Pose::from_translation(rv(self.player.center));
-            let mv = self.kcc.move_shape(TICK, &qp, &probe, &pose, Vector::new(0.0, 0.0, (STAND_H - CROUCH_H) * 2.0), |_| {});
-            if mv.translation.z >= (STAND_H - CROUCH_H) * 2.0 - 0.5 {
-                self.player.crouched = false;
-                self.player.center.z += STAND_H - CROUCH_H;
-            }
-        }
-        let fh = Vec3::new(fwd.x, fwd.y, 0.0).normalize_or(Vec3::X);
-        let rh = Vec3::new(right.x, right.y, 0.0).normalize_or(Vec3::Y);
-        let mut wish = fh * inp.fwd + rh * inp.right;
-        let wl = wish.length();
-        if wl > 1e-3 {
-            wish /= wl;
-        }
-        let maxspeed = if self.player.crouched {
-            70.0
-        } else if inp.sprint {
-            400.0
-        } else if inp.walk {
-            100.0
+        self.player.duck_ms = (self.player.duck_ms - (TICK * 1000.0) as i32).max(0);
+        self.touched.clear();
+        self.check_stuck();
+        self.categorize_position();
+        self.duck(inp);
+        self.player.vel.z -= GRAVITY * 0.5 * TICK;
+        self.check_velocity();
+        if inp.jump {
+            self.check_jump();
         } else {
-            200.0
-        };
-        let v = &mut self.player.vel;
-        if self.player.on_ground {
-            let sp = Vec3::new(v.x, v.y, 0.0).length();
-            if sp > 0.1 {
-                let drop = sp.max(100.0) * 8.0 * TICK;
-                let ns = (sp - drop).max(0.0) / sp;
-                v.x *= ns;
-                v.y *= ns;
-            }
+            self.player.old_jump = false;
         }
-        if wl > 1e-3 {
-            let ws = if self.player.on_ground { maxspeed } else { maxspeed.min(30.0) };
-            let cur = v.dot(wish);
-            let add = ws - cur;
-            if add > 0.0 {
-                let a = (10.0 * TICK * maxspeed).min(add);
-                *v += wish * a;
-            }
-        }
-        if inp.jump && self.player.on_ground && !self.jump_latch {
-            v.z = 200.0;
-            self.player.on_ground = false;
-            self.jump_latch = true;
-        }
-        if !inp.jump {
-            self.jump_latch = false;
-        }
-        if !self.player.on_ground {
-            v.z -= GRAVITY * TICK;
-        }
-        let desired = *v * TICK;
-        let shape = self.shape();
-        let pose = Pose::from_translation(rv(self.player.center));
-        let mut hits: Vec<ColliderHandle> = Vec::new();
-        let mv = {
-            let qp = self.pw.query_pipeline_with_filter(self.player_filter());
-            self.kcc.move_shape(TICK, &qp, &shape, &pose, rv(desired), |c| hits.push(c.handle))
-        };
-        let t = gv(mv.translation);
-        self.player.center += t;
-        let was_falling = self.player.vel.z <= 0.0;
-        self.player.on_ground = mv.grounded && was_falling;
         if self.player.on_ground {
             self.player.vel.z = 0.0;
-        } else if desired.z > 0.0 && t.z < desired.z * 0.5 {
+            self.friction();
+        }
+        self.check_velocity();
+        if self.player.on_ground {
+            self.walk_move(inp);
+        } else {
+            self.air_move(inp);
+        }
+        self.categorize_position();
+        self.check_velocity();
+        self.player.vel.z -= GRAVITY * 0.5 * TICK;
+        self.check_velocity();
+        if self.player.on_ground {
             self.player.vel.z = 0.0;
         }
-        let dxy = Vec3::new(desired.x, desired.y, 0.0);
-        if dxy.length() > 1e-4 {
-            let txy = Vec3::new(t.x, t.y, 0.0);
-            let keep = txy.length() / dxy.length();
-            if keep < 0.999 {
-                self.player.vel.x = t.x / TICK;
-                self.player.vel.y = t.y / TICK;
-            }
-        }
+        self.player.sync();
         let push = Vec3::new(self.player.vel.x, self.player.vel.y, 0.0);
+        let hits = std::mem::take(&mut self.touched);
         for h in hits {
             let Some(c) = self.pw.colliders.get(h) else { continue };
             let Some(bh) = c.parent() else { continue };
