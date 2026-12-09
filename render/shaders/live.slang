@@ -352,11 +352,12 @@ void skybake(uint3 id : SV_DispatchThreadID) {
     float3 ro = snap(lx.pos, n, lx.pos);
     float3x3 tb = basis_of(n);
     uint seed = hash(idx * 2654435761u + 77u);
-    uint rays = 48u;
+    uint side = 16u;
+    uint rays = side * side;
     float hits = 0.0;
     for (uint k = 0u; k < rays; k++) {
-        float r1 = (float(k) + rnd(seed)) / float(rays);
-        float r2 = rnd(seed);
+        float r1 = (float(k / side) + rnd(seed)) / float(side);
+        float r2 = (float(k % side) + rnd(seed)) / float(side);
         float rr = sqrt(r1);
         float ph = 6.2831853 * r2;
         float3 d = normalize(tb[0] * (rr * cos(ph)) + tb[1] * (rr * sin(ph)) + n * sqrt(max(1.0 - r1, 0.0)));
