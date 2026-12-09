@@ -83,7 +83,7 @@ GOut fs(VOut i) {
         float3 b = p2 * du1.y + p1 * du2.y;
         float im = rsqrt(max(max(dot(t, t), dot(b, b)), 1e-20));
         float3 ts = bt.xyz * 2.0 - 1.0;
-        float3 pn = t * im * ts.x - b * im * ts.y + nrm * max(ts.z, 0.05);
+        float3 pn = t * im * ts.x + b * im * ts.y + nrm * max(ts.z, 0.05);
         if (all(isfinite(pn)) && dot(pn, pn) > 1e-8) {
             nrm = normalize(pn);
         }
