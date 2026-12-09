@@ -5,11 +5,34 @@
 struct Hist {
     float3 pos;
     uint nrm;
-    float3 hd;
-    float age;
-    float3 hs;
-    float pad;
+    uint4 ds;
+    uint4 ga;
 };
+
+float3 h_d(Hist h) {
+    return float3(f16tof32(h.ds.x), f16tof32(h.ds.x >> 16u), f16tof32(h.ds.y));
+}
+
+float3 h_s(Hist h) {
+    return float3(f16tof32(h.ds.y >> 16u), f16tof32(h.ds.z), f16tof32(h.ds.z >> 16u));
+}
+
+float3 h_g(Hist h) {
+    return float3(f16tof32(h.ga.x), f16tof32(h.ga.x >> 16u), f16tof32(h.ga.y));
+}
+
+float h_age(Hist h) {
+    return asfloat(h.ga.z);
+}
+
+struct Tri {
+    float4 uv01;
+    float2 uv2;
+    float2 pad0;
+    float4 refl;
+};
+
+[[vk::binding(30, 0)]] StructuredBuffer<Tri> tris;
 
 static const uint RIS_CANDIDATES = 8u;
 
@@ -200,7 +223,8 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
     }
     GroupMemoryBarrierWithGroupSync();
     uint tn = min(tile_count, 1024u);
-    bool tile_has_ris = frame.extra.z != 0u && tn > 64u && frame.counts.y == 2u;
+    bool gi_on = frame.extra.w != 0u && frame.counts.y == 2u;
+    bool tile_has_ris = (frame.extra.z != 0u && tn > 64u && frame.counts.y == 2u) || gi_on;
     if (li == 0u) {
         uint tix = wg.y * ((uint(frame.screen.x) + 15u) / 16u) + wg.x;
         tile_ris[tix] = tile_has_ris ? 1u : 0u;
@@ -218,6 +242,7 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
     float ctr = 1.0;
     float3 nd = float3(0.0);
     float3 nsp = float3(0.0);
+    float3 ngi = float3(0.0);
 
     float2 uv = (float2(id.xy) + 0.5) * frame.screen.zw;
     float2 ndc = uv * 2.0 - 1.0;
@@ -315,7 +340,11 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                         spec += l.color * (lf.w * ndl * sh * spec_ggx(n, vdir, lf.xyz, rough, f0));
                     }
                 }
+                float3 cd = float3(0.0);
+                float3 cs = float3(0.0);
+                bool ris_px = false;
                 if (ris) {
+                    ris_px = true;
                     uint seed = (id.x * 1973u + id.y * 9277u + frame.extra.y * 26699u) | 1u;
                     pcg(seed);
                     uint sel = 0xffffffffu;
@@ -332,24 +361,6 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                             psel = ph;
                         }
                     }
-                    float dcam = length(p - frame.cam_pos.xyz);
-                    float4 pc = mul(frame.prev_view_proj, float4(p, 1.0));
-                    float3 hd = float3(0.0);
-                    float3 hs = float3(0.0);
-                    float age = 0.0;
-                    if (frame.extra.y > 0u && pc.w > 0.0) {
-                        int2 pp = int2((pc.xy / pc.w * 0.5 + 0.5) * frame.screen.xy);
-                        if (all(pp >= 0) && all(pp < int2(size))) {
-                            Hist h0 = hist_in[uint(pp.y) * size.x + uint(pp.x)];
-                            if (h0.age > 0.0 && h0.age < 1e4 && length(h0.pos - p) <= 0.03 * dcam + 2.0 && dot(unpack_nrm(h0.nrm), n) >= 0.9 && all(isfinite(h0.hd)) && all(isfinite(h0.hs))) {
-                                hd = h0.hd;
-                                hs = h0.hs;
-                                age = h0.age;
-                            }
-                        }
-                    }
-                    float3 cd = float3(0.0);
-                    float3 cs = float3(0.0);
                     if (sel != 0xffffffffu && psel > 0.0) {
                         float wt = wsum / (float(nc) * psel);
                         Light l = lights[sel];
@@ -363,26 +374,10 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                             cs = e * (vis * wt * spec_ggx(n, vdir, ld, rough, f0));
                         }
                     }
-                    float ha = max(1.0 / (age + 1.0), 0.08);
-                    hd = lerp(hd, cd, ha);
-                    hs = lerp(hs, cs, ha);
-                    age = min(age + 1.0, 64.0);
-                    if (mode == 2u) {
-                        cflag = 1u;
-                        nd = hd;
-                        nsp = hs;
-                    } else {
-                        direct += hd;
-                        spec += hs;
+                    if (mode != 2u) {
+                        direct += cd;
+                        spec += cs;
                     }
-                    Hist o;
-                    o.pos = p;
-                    o.nrm = pack_nrm(n);
-                    o.hd = hd;
-                    o.age = age;
-                    o.hs = hs;
-                    o.pad = 0.0;
-                    hist_out[uint(px.y) * size.x + uint(px.x)] = o;
                 }
                 float sv = sky_visibility(p, n, noise);
                 if ((flags & 24u) == 0u && lmuv.x >= 0.0) {
@@ -392,13 +387,80 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                 if (mode == 12u) {
                     direct = float3(sv, frac(lmv.z * 512.0), frac(lmv.w * 512.0));
                 }
-                if (estimate) {
-                    if (cflag != 0u) {
+                if (gi_on) {
+                    indirect = float3(0.0);
+                } else if (estimate) {
+                    if (ris_px && mode == 2u) {
                         cr = baked - direct;
                         cflag |= 2u;
                     } else {
                         indirect = max(baked - direct, float3(0.0)) * frame.params.y;
                     }
+                }
+                if (tile_has_ris && mode == 2u) {
+                    uint gseed = (id.x * 7919u + id.y * 104729u + frame.extra.y * 15485863u) | 1u;
+                    pcg(gseed);
+                    float3 cg = float3(0.0);
+                    if (gi_on) {
+                        float3 tb = abs(ng.z) < 0.9 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+                        float3 tu = normalize(cross(ng, tb));
+                        float3 tv = cross(ng, tu);
+                        float r1 = rnd(gseed);
+                        float r2 = rnd(gseed);
+                        float rr = sqrt(r1);
+                        float phi = 6.2831853 * r2;
+                        float3 gd = normalize(tu * (rr * cos(phi)) + tv * (rr * sin(phi)) + ng * sqrt(max(1.0 - r1, 0.0)));
+                        RayDesc gr;
+                        gr.Origin = p + ng * 0.75;
+                        gr.Direction = gd;
+                        gr.TMin = 0.1;
+                        gr.TMax = 1e5;
+                        RayQuery<RAY_FLAG_FORCE_OPAQUE> gq;
+                        gq.TraceRayInline(acc_l, RAY_FLAG_FORCE_OPAQUE, 0xFF, gr);
+                        gq.Proceed();
+                        if (gq.CommittedStatus() != COMMITTED_NOTHING) {
+                            Tri tr = tris[gq.CommittedPrimitiveIndex()];
+                            if (tr.uv01.x >= 0.0) {
+                                float2 b = gq.CommittedTriangleBarycentrics();
+                                float2 tuv = tr.uv01.xy * (1.0 - b.x - b.y) + tr.uv01.zw * b.x + tr.uv2 * b.y;
+                                float3 tot = live_in.SampleLevel(samp_clamp, tuv, 0.0).rgb + bounce_in.SampleLevel(samp_clamp, tuv, 0.0).rgb;
+                                cg = tot * tr.refl.rgb * max(dot(n, gd), 0.0) / max(dot(ng, gd), 1e-3);
+                            }
+                        }
+                    }
+                    float dcam = length(p - frame.cam_pos.xyz);
+                    float4 pc = mul(frame.prev_view_proj, float4(p, 1.0));
+                    float3 hd = float3(0.0);
+                    float3 hs = float3(0.0);
+                    float3 hg = float3(0.0);
+                    float age = 0.0;
+                    if (frame.extra.y > 0u && pc.w > 0.0) {
+                        int2 pp = int2((pc.xy / pc.w * 0.5 + 0.5) * frame.screen.xy);
+                        if (all(pp >= 0) && all(pp < int2(size))) {
+                            Hist h0 = hist_in[uint(pp.y) * size.x + uint(pp.x)];
+                            if (h_age(h0) > 0.0 && h_age(h0) < 1e4 && length(h0.pos - p) <= 0.03 * dcam + 2.0 && dot(unpack_nrm(h0.nrm), n) >= 0.9 && all(isfinite(h_d(h0))) && all(isfinite(h_s(h0))) && all(isfinite(h_g(h0)))) {
+                                hd = h_d(h0);
+                                hs = h_s(h0);
+                                hg = h_g(h0);
+                                age = h_age(h0);
+                            }
+                        }
+                    }
+                    float ha = max(1.0 / (age + 1.0), 0.05);
+                    hd = lerp(hd, cd, ha);
+                    hs = lerp(hs, cs, ha);
+                    hg = lerp(hg, cg, ha);
+                    age = min(age + 1.0, 64.0);
+                    Hist o;
+                    o.pos = p;
+                    o.nrm = pack_nrm(n);
+                    o.ds = uint4(f32tof16(hd.x) | (f32tof16(hd.y) << 16u), f32tof16(hd.z) | (f32tof16(hs.x) << 16u), f32tof16(hs.y) | (f32tof16(hs.z) << 16u), 0u);
+                    o.ga = uint4(f32tof16(hg.x) | (f32tof16(hg.y) << 16u), f32tof16(hg.z), asuint(age), 0u);
+                    hist_out[uint(px.y) * size.x + uint(px.x)] = o;
+                    nd = hd;
+                    nsp = hs;
+                    ngi = hg;
+                    cflag |= 1u;
                 }
             }
             if (mode >= 8u && mode != 12u) {
@@ -596,7 +658,11 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
     co.pad2 = 0.0;
     if (tile_has_ris) {
         comp_out[uint(px.y) * size.x + uint(px.x)] = co;
-        noisy_out[uint(px.y) * size.x + uint(px.x)] = uint4(f32tof16(nd.x) | (f32tof16(nd.y) << 16u), f32tof16(nd.z) | (f32tof16(nsp.x) << 16u), f32tof16(nsp.y) | (f32tof16(nsp.z) << 16u), cflag & 1u);
+        uint ni = uint(px.y) * size.x + uint(px.x);
+        noisy_out[ni] = uint4(f32tof16(nd.x) | (f32tof16(nd.y) << 16u), f32tof16(nd.z) | (f32tof16(nsp.x) << 16u), f32tof16(nsp.y) | (f32tof16(nsp.z) << 16u), cflag & 1u);
+        if (gi_on) {
+            noisy_out[size.x * size.y + ni] = uint4(f32tof16(ngi.x) | (f32tof16(ngi.y) << 16u), f32tof16(ngi.z), 0u, 0u);
+        }
     }
 }
 

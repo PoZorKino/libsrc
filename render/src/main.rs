@@ -107,6 +107,7 @@ fn parse_args() -> Result<Args> {
             "--aces" => a.params.aces = true,
             "--noshadows" => a.params.shadows = false,
             "--exact-lights" => a.params.ris = false,
+            "--gi" => a.params.gi = true,
             "--light-size" => a.params.light_size = next(&mut i)?.parse()?,
             "--indirect-scale" => a.params.indirect_scale = next(&mut i)?.parse()?,
             "--move-light" => {
@@ -242,6 +243,14 @@ fn run_shot(a: &Args) -> Result<()> {
     let mut r = Renderer::new(ctx, &w, a.width, a.height, fmt)?;
     apply_moves(&mut r, &a.light_moves);
     let mut cam = initial_camera(a, &w);
+    if std::env::var("SRCRENDER_NEAREST").is_ok() {
+        let mut near: Vec<(f32, usize)> = w.lights.iter().enumerate().map(|(i, l)| (l.pos.distance(cam.pos), i)).collect();
+        near.sort_by(|x, y| x.0.total_cmp(&y.0));
+        eprintln!("camera {:?} yaw {}", cam.pos, cam.yaw);
+        for (d, i) in near.iter().take(4) {
+            eprintln!("light {} {:?} {:?} at {:.0}", i, w.lights[*i].kind, w.lights[*i].pos, d);
+        }
+    }
     let mut phys_mats: Option<Vec<glam::Mat4>> = None;
     if let Ok(t) = std::env::var("SRCRENDER_PHYSTEST") {
         let mut ph = phys::Physics::new(&w);

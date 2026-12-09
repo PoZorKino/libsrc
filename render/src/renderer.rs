@@ -110,6 +110,7 @@ pub struct Params {
     pub raw: bool,
     pub aces: bool,
     pub ris: bool,
+    pub gi: bool,
 }
 
 impl Default for Params {
@@ -130,6 +131,7 @@ impl Default for Params {
             raw: false,
             aces: false,
             ris: true,
+            gi: false,
         }
     }
 }
@@ -1556,7 +1558,7 @@ impl Renderer {
             sp4: self.skypaint.map(|s| s.suncolor.extend(s.starfade)).unwrap_or(Vec4::ZERO),
             sky_fog: self.sky_fog.map(|f| Vec4::new(f.1[0], f.1[1], f.1[2], 1.0)).unwrap_or(Vec4::ZERO),
             sky_fog_color: self.sky_fog.map(|f| Vec3::from(f.0).extend(0.0)).unwrap_or(Vec4::ZERO),
-            extra: [self.lights.iter().position(|l| l.kind == LightKind::Sun).map(|i| i as u32).unwrap_or(u32::MAX), self.frame_index as u32, p.ris as u32, 0],
+            extra: [self.lights.iter().position(|l| l.kind == LightKind::Sun).map(|i| i as u32).unwrap_or(u32::MAX), self.frame_index as u32, p.ris as u32, (p.gi && p.mode == 2) as u32],
         };
         self.frame_buf.write(0, &[ubo]);
         self.prev_view_proj = vp;
@@ -1726,7 +1728,7 @@ impl Renderer {
                 self.live_params = lp;
                 self.live_global = true;
             }
-            if self.luxel_count > 0 && p.mode >= 8 {
+            if self.luxel_count > 0 && (p.mode >= 8 || (p.gi && p.mode == 2)) {
                 let lc = self.luxel_count as u64;
                 let target = LIVE_TARGET;
                 if self.live_global || self.live_sph.len() > 6 {
@@ -1771,7 +1773,7 @@ impl Renderer {
                 }
                 self.live_global = false;
                 self.live_sph.clear();
-                if p.mode == 8 && self.bounce_left > 0 {
+                if (p.mode == 8 || (p.gi && p.mode == 2)) && self.bounce_left > 0 {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_bounce);
                     d.cmd_push_constants(cmd, self.layout, stages, 0, bytemuck::cast_slice(&pc));
                     d.cmd_dispatch(cmd, gx, gy, 1);
@@ -1789,7 +1791,7 @@ impl Renderer {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_lighting);
             d.cmd_dispatch(cmd, w.div_ceil(16), h.div_ceil(16), 1);
             ctx.memory_barrier(cmd);
-            if p.ris && p.mode == 2 {
+            if (p.ris || p.gi) && p.mode == 2 {
                 let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_atrous);
                 let mut src = 0u32;
