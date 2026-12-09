@@ -204,6 +204,7 @@ void direct(uint3 id : SV_DispatchThreadID) {
         mk = float4(0.0);
     }
     float3 c = float3(0.0);
+    float wsum = 0.0;
     for (uint i = 0u; i < nl; i++) {
         Light l = lights[i];
         uint slot = 4u;
@@ -216,11 +217,41 @@ void direct(uint3 id : SV_DispatchThreadID) {
             mk[slot] = lerp(mk[slot], light_vis(l, ro, n, seed), wgt);
             continue;
         }
-        float3 u = unshadowed(l, p, n);
-        if (lum(u) <= 0.0) {
-            continue;
+        wsum += lum(unshadowed(l, p, n));
+    }
+    if (wsum > 0.0) {
+        uint picks = 4u;
+        float step = wsum / float(picks);
+        float target = rnd(seed) * step;
+        float acc = 0.0;
+        uint k = 0u;
+        for (uint i = 0u; i < nl && k < picks; i++) {
+            bool is_slot = false;
+            for (uint j = 0u; j < 4u; j++) {
+                if (slot_of(st, j) == i) {
+                    is_slot = true;
+                }
+            }
+            if (is_slot) {
+                continue;
+            }
+            Light l = lights[i];
+            float3 u = unshadowed(l, p, n);
+            float w = lum(u);
+            if (w <= 0.0) {
+                continue;
+            }
+            acc += w;
+            float hits = 0.0;
+            while (k < picks && target < acc) {
+                hits += 1.0;
+                target += step;
+                k++;
+            }
+            if (hits > 0.0) {
+                c += u * (light_vis(l, ro, n, seed) * hits * step / w);
+            }
         }
-        c += u * light_vis(l, ro, n, seed);
     }
     float3 sky = frame.sky_ambient.rgb;
     if (max(sky.x, max(sky.y, sky.z)) > 0.0) {

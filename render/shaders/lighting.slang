@@ -576,6 +576,35 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                         }
                     }
                     rest = max((rs - sub) / max(rw, 1e-4), float3(0.0));
+                    if (f0 > 0.0) {
+                        for (uint tj = 0u; tj < tn; tj++) {
+                            uint li2 = tile_lights[tj];
+                            bool in_slot = false;
+                            for (uint j = 0u; j < 4u; j++) {
+                                if (slot_of(st0, j) == li2) {
+                                    in_slot = true;
+                                }
+                            }
+                            if (in_slot) {
+                                continue;
+                            }
+                            Light l = lights[li2];
+                            float4 lf = light_falloff(l, p);
+                            float ndl = dot(n, lf.xyz);
+                            if (lf.w <= 0.0 || ndl <= 0.0) {
+                                continue;
+                            }
+                            float3 u = l.color * (lf.w * ndl);
+                            if (lum(u) < 0.03) {
+                                continue;
+                            }
+                            float vis = smoothstep(0.0, 0.08, dot(ng, lf.xyz));
+                            if (vis > 0.0 && l.shadow >= 0 && (frame.counts.w & 2u) != 0u) {
+                                vis *= shadow_hard(l, p + ng * 2.0);
+                            }
+                            spec += u * (vis * spec_ggx(n, vdir, lf.xyz, rough, f0));
+                        }
+                    }
                     float2 ts = 1.0 / lsz;
                     float3 bs = float3(0.0);
                     float bw = 0.0;

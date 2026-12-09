@@ -180,7 +180,8 @@ struct Targets {
     refl_depth: Image,
 }
 
-const LIVE_TARGET: u32 = 96;
+const LIVE_TARGET: u32 = 32;
+const BAKE_BOUNCES: u32 = 8;
 const DELTA_GOAL: u32 = 32;
 const DELTA_SLOTS: usize = 24;
 
@@ -252,6 +253,7 @@ pub struct Renderer {
     direct_left: u32,
     live_seeded: bool,
     live_local: bool,
+    need_bake: bool,
     live_delta: bool,
     live_orig: Vec<crate::world::Light>,
     live_chg: Vec<(usize, [f32; 18])>,
@@ -1171,6 +1173,7 @@ impl Renderer {
             direct_left: 0,
             live_seeded: seeded,
             live_local: false,
+            need_bake: std::env::var("SRCRENDER_NO_BAKE").is_err(),
             live_delta: seeded,
             live_orig: if seeded { world.lights.clone() } else { Vec::new() },
             live_chg: Vec::new(),
@@ -1242,6 +1245,41 @@ impl Renderer {
         r.bake_sky()?;
         eprintln!("renderer ready in {:.2}s", t0.elapsed().as_secs_f32());
         Ok(r)
+    }
+
+    fn bake_live(&self, parity: usize) -> Result<()> {
+        let t = std::time::Instant::now();
+        let groups = self.luxel_count.div_ceil(64);
+        let gx = groups.min(65535);
+        let gy = groups.div_ceil(gx);
+        let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
+        let sets = [self.sets0[parity], self.set1];
+        let passes = LIVE_TARGET + BAKE_BOUNCES;
+        for k in 0..passes {
+            let bounce = k >= LIVE_TARGET;
+            let mut pc = [0u32; 32];
+            pc[0] = self.luxel_count;
+            pc[1] = gx * 64;
+            pc[2] = 7919 + k;
+            pc[3] = if k == 0 || k == LIVE_TARGET { 0x100 } else { 0 };
+            pc[4] = u32::MAX;
+            pc[5] = LIVE_TARGET;
+            pc[6] = LIVE_TARGET;
+            pc[7] = 1;
+            let pipe = if bounce { self.p_bounce } else { self.p_live };
+            let budget = self.budget_buf.buf;
+            self.ctx.one_time(|cmd| unsafe {
+                let d = &self.ctx.device;
+                d.cmd_fill_buffer(cmd, budget, 0, 16, 0);
+                self.ctx.memory_barrier(cmd);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &sets, &[]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+                d.cmd_push_constants(cmd, self.layout, stages, 0, bytemuck::cast_slice(&pc));
+                d.cmd_dispatch(cmd, gx, gy, 1);
+            })?;
+        }
+        eprintln!("light baked in {:.2}s ({} direct + {} bounce passes)", t.elapsed().as_secs_f32(), LIVE_TARGET, BAKE_BOUNCES);
+        Ok(())
     }
 
     fn bake_sky(&self) -> Result<()> {
@@ -1637,6 +1675,19 @@ impl Renderer {
         };
         self.frame_buf.write(0, &[ubo]);
         self.prev_view_proj = vp;
+        if self.need_bake && self.luxel_count > 0 && (p.mode >= 8 || (p.gi && p.mode == 2)) {
+            self.need_bake = false;
+            self.bake_live(parity)?;
+            self.live_snap = self.lights.iter().map(live_key).collect();
+            self.live_params = [p.light_size, p.sun_angle, p.sky];
+            self.live_global = false;
+            self.live_sph.clear();
+            self.live_delta = false;
+            self.live_seeded = false;
+            self.direct_left = 0;
+            self.bounce_left = 0;
+            self.tier_frames = u32::MAX / 2;
+        }
 
         let cmd = self.cmd;
         unsafe {
