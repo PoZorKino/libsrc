@@ -173,6 +173,7 @@ pub struct Bsp {
     pub models: Vec<Model>,
     pub brushes: Vec<Brush>,
     pub brush_planes: Vec<u16>,
+    pub brush_side_tex: Vec<i16>,
     pub leafbrushes: Vec<u16>,
     pub off_styles: Vec<u8>,
     pub worldlights: Vec<WorldLight>,
@@ -312,6 +313,7 @@ impl Bsp {
         });
         let brushes = chunks(l.get(18), 12, |c| Brush { first_side: rd_i32(c, 0), num_sides: rd_i32(c, 4), contents: rd_i32(c, 8) });
         let brush_planes = chunks(l.get(19), 8, |c| rd_u16(c, 0));
+        let brush_side_tex = chunks(l.get(19), 8, |c| rd_u16(c, 2) as i16);
         let leafbrushes = chunks(l.get(17), 2, |c| rd_u16(c, 0));
         let mut off_styles: Vec<u8> = Vec::new();
         if let Ok(v) = std::env::var("SRCRENDER_OFFSTYLE") {
@@ -427,6 +429,7 @@ impl Bsp {
             models,
             brushes,
             brush_planes,
+            brush_side_tex,
             leafbrushes,
             off_styles,
             worldlights,
@@ -667,6 +670,15 @@ impl Bsp {
         let mut v: Vec<usize> = seen.into_iter().collect();
         v.sort();
         v
+    }
+
+    pub fn brush_is_sky(&self, bi: usize) -> bool {
+        let Some(b) = self.brushes.get(bi) else { return false };
+        (0..b.num_sides.max(0) as usize)
+            .filter_map(|k| self.brush_side_tex.get(b.first_side as usize + k))
+            .filter(|&&t| t >= 0)
+            .filter_map(|&t| self.texinfos.get(t as usize))
+            .any(|ti| ti.flags & (SURF_SKY | SURF_SKY2D) != 0)
     }
 
     pub fn brush_hull(&self, bi: usize) -> Vec<[f32; 3]> {

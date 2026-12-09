@@ -380,7 +380,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
         if c & (SOLIDISH | PLAYERCLIP) != 0 {
             let pts = brush_pts(bi);
             if pts.len() >= 4 {
-                if c & 1 != 0 && c & (2 | 8) == 0 {
+                if c & 1 != 0 && c & (2 | 8) == 0 && !bsp.brush_is_sky(bi) {
                     occluders.push(pts.clone());
                 }
                 hulls.push((pts, c & SOLIDISH == 0));
