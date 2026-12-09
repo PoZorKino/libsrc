@@ -88,6 +88,13 @@ pub struct Material {
     pub reflectamount: Option<f32>,
     pub scroll1: Option<[f32; 2]>,
     pub scroll2: Option<[f32; 2]>,
+    pub phong: bool,
+    pub phongexponent: Option<f32>,
+    pub phongboost: Option<f32>,
+    pub ssbump: bool,
+    pub envmap: bool,
+    pub base_mask: bool,
+    pub bump_mask: bool,
 }
 
 fn get<'a>(b: &'a [(String, Kv)], k: &str) -> Option<&'a str> {
@@ -206,5 +213,12 @@ pub fn load(fs: &GameFs, name: &str) -> Option<Material> {
         reflectamount: get(&b, "$reflectamount").and_then(|s| s.trim().parse().ok()),
         scroll1: get(&b, "$scroll1").and_then(vec2),
         scroll2: get(&b, "$scroll2").and_then(vec2),
+        phong: flag(&b, "$phong"),
+        phongexponent: get(&b, "$phongexponent").and_then(|s| s.trim().parse().ok()),
+        phongboost: get(&b, "$phongboost").and_then(|s| s.trim().parse().ok()),
+        ssbump: flag(&b, "$ssbump"),
+        envmap: get(&b, "$envmap").is_some(),
+        base_mask: flag(&b, "$basealphaenvmapmask") || flag(&b, "$basemapalphaphongmask"),
+        bump_mask: flag(&b, "$normalmapalphaenvmapmask"),
     })
 }

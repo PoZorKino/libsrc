@@ -143,6 +143,7 @@ pub struct Draw {
     pub fog: [f32; 4],
     pub water: [f32; 4],
     pub scroll: [f32; 4],
+    pub surf: [u32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -231,6 +232,7 @@ pub struct World {
     pub indices: Vec<u32>,
     pub draws: Vec<Draw>,
     pub textures: Vec<Tex>,
+    pub linear: std::collections::HashSet<u32>,
     pub lm_size: (u32, u32),
     pub live_size: (u32, u32),
     pub lm_full: Vec<f32>,
@@ -268,12 +270,35 @@ fn checker() -> Tex {
 
 struct TexCache<'a> {
     fs: &'a GameFs,
+    surf: HashMap<u32, [u32; 4]>,
     textures: Vec<Tex>,
     by_name: HashMap<String, u32>,
     missing: Vec<String>,
 }
 
+pub const SURF_NONE: [u32; 4] = [u32::MAX, 0x3f4c_cccd, 0x3f00_0000, 0];
+
 impl<'a> TexCache<'a> {
+    fn add_surf(&mut self, base: u32, m: &crate::vmt::Material) {
+        let bump = match m.bumpmap.as_deref() {
+            Some(b) if !m.ssbump => match self.get(b) {
+                0 => u32::MAX,
+                i => i,
+            },
+            _ => u32::MAX,
+        };
+        let (rough, spec, mask) = if m.phong {
+            let e = m.phongexponent.unwrap_or(20.0).max(1.0);
+            let r = (2.0 / (e + 2.0)).sqrt().clamp(0.08, 1.0);
+            (r, 2.0 * m.phongboost.unwrap_or(1.0), if m.base_mask { 1 } else if bump != u32::MAX { 2 } else { 0 })
+        } else if m.envmap {
+            (0.3, 1.0, if m.base_mask { 1 } else if m.bump_mask && bump != u32::MAX { 2 } else { 0 })
+        } else {
+            (0.8, 0.5, 0)
+        };
+        self.surf.entry(base).or_insert([bump, f32::to_bits(rough), f32::to_bits(spec), mask]);
+    }
+
     fn get(&mut self, name: &str) -> u32 {
         let key = name.to_lowercase().replace('\\', "/");
         if let Some(&i) = self.by_name.get(&key) {
@@ -341,7 +366,7 @@ pub fn light_range(color: Vec3, c: f32, l: f32, q: f32, radius: f32) -> f32 {
 }
 
 pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f32) -> World {
-    let mut tc = TexCache { fs, textures: vec![checker(), solid([22, 38, 40, 255]), solid([200, 210, 220, 60])], by_name: HashMap::new(), missing: vec![] };
+    let mut tc = TexCache { fs, surf: HashMap::new(), textures: vec![checker(), solid([22, 38, 40, 255]), solid([200, 210, 220, 60])], by_name: HashMap::new(), missing: vec![] };
     let mut mat_cache: HashMap<String, (u32, u32, u32)> = HashMap::new();
 
     let mut objects: Vec<Obj> = Vec::new();
@@ -470,6 +495,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
                 }
                 Some(m) => {
                     let t1 = m.basetexture.as_deref().map(|b| tc.get(b)).unwrap_or(0);
+                    tc.add_surf(t1, &m);
                     let t2 = m.basetexture2.as_deref().map(|b| tc.get(b)).unwrap_or(u32::MAX);
                     let mut flags = 0;
                     if m.alphatest {
@@ -961,7 +987,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
     for k in keys {
         let idx = &batches[&k];
         let wf = if k.2 & MAT_WATER != 0 { water_fog.get(&k.0).copied().unwrap_or([0.02, 0.04, 0.05, 256.0, 0.0, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0]) } else { [0.0; 12] };
-        draws.push(Draw { obj: k.3, first: indices.len() as u32, count: idx.len() as u32, tex: k.0, tex2: k.1, flags: k.2, fog: [wf[0], wf[1], wf[2], wf[3]], water: [wf[4], wf[5], wf[6], wf[7]], scroll: [wf[8], wf[9], wf[10], wf[11]] });
+        draws.push(Draw { obj: k.3, first: indices.len() as u32, count: idx.len() as u32, tex: k.0, tex2: k.1, flags: k.2, fog: [wf[0], wf[1], wf[2], wf[3]], water: [wf[4], wf[5], wf[6], wf[7]], scroll: [wf[8], wf[9], wf[10], wf[11]], surf: if k.2 & MAT_WATER != 0 { SURF_NONE } else { tc.surf.get(&k.0).copied().unwrap_or(SURF_NONE) } });
         indices.extend_from_slice(idx);
     }
 
@@ -1157,6 +1183,7 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
         textures: tc.textures,
         lm_size: (lm_w, lm_h),
         live_size: (live_w, live_h),
+        linear: tc.surf.values().map(|v| v[0]).filter(|&b| b != u32::MAX).collect(),
         lm_full,
         lm_indirect,
         luxels,
@@ -1193,6 +1220,7 @@ fn resolve_mat(fs: &GameFs, tc: &mut TexCache, lname: &str) -> Option<(u32, u32,
         return Some((1, u32::MAX, MAT_UNLIT));
     }
     let t1 = m.basetexture.as_deref().map(|b| tc.get(b)).unwrap_or(2);
+    tc.add_surf(t1, &m);
     let t2 = m.basetexture2.as_deref().map(|b| tc.get(b)).unwrap_or(u32::MAX);
     let mut flags = 0;
     if m.basetexture.is_none() {

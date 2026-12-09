@@ -234,7 +234,7 @@ pub struct Renderer {
     vbuf: Buffer,
     ibuf: Buffer,
     index_count: u32,
-    draws: Vec<(u32, u32, [u32; 4])>,
+    draws: Vec<(u32, u32, [u32; 8])>,
     water_draws: Vec<(u32, u32, u32, [f32; 4], [f32; 4], [f32; 4])>,
     p_water: vk::Pipeline,
     p_reflect: vk::Pipeline,
@@ -439,13 +439,17 @@ impl Renderer {
         let ibuf = ctx.upload_buffer(bytemuck::cast_slice(&world.indices), vk::BufferUsageFlags::INDEX_BUFFER, "ib")?;
 
         let mut textures = Vec::new();
-        for t in &world.textures {
-            let fmt = match t.format {
-                TexFormat::Bc1 => vk::Format::BC1_RGBA_SRGB_BLOCK,
-                TexFormat::Bc1a => vk::Format::BC1_RGBA_SRGB_BLOCK,
-                TexFormat::Bc2 => vk::Format::BC2_SRGB_BLOCK,
-                TexFormat::Bc3 => vk::Format::BC3_SRGB_BLOCK,
-                TexFormat::Rgba8 => vk::Format::R8G8B8A8_SRGB,
+        for (ti, t) in world.textures.iter().enumerate() {
+            let lin = world.linear.contains(&(ti as u32));
+            let fmt = match (t.format, lin) {
+                (TexFormat::Bc1 | TexFormat::Bc1a, false) => vk::Format::BC1_RGBA_SRGB_BLOCK,
+                (TexFormat::Bc1 | TexFormat::Bc1a, true) => vk::Format::BC1_RGBA_UNORM_BLOCK,
+                (TexFormat::Bc2, false) => vk::Format::BC2_SRGB_BLOCK,
+                (TexFormat::Bc2, true) => vk::Format::BC2_UNORM_BLOCK,
+                (TexFormat::Bc3, false) => vk::Format::BC3_SRGB_BLOCK,
+                (TexFormat::Bc3, true) => vk::Format::BC3_UNORM_BLOCK,
+                (TexFormat::Rgba8, false) => vk::Format::R8G8B8A8_SRGB,
+                (TexFormat::Rgba8, true) => vk::Format::R8G8B8A8_UNORM,
             };
             let mut d = ImageDesc::d2(fmt, t.width, t.height, U::SAMPLED | U::TRANSFER_DST);
             d.mips = t.mips.len() as u32;
@@ -1024,7 +1028,7 @@ impl Renderer {
             .draws
             .iter()
             .filter(|d| d.flags & crate::world::MAT_WATER == 0)
-            .map(|d| (d.first, d.count, [d.tex, d.tex2, d.flags, d.obj]))
+            .map(|d| (d.first, d.count, [d.tex, d.tex2, d.flags, d.obj, d.surf[0], d.surf[1], d.surf[2], d.surf[3]]))
             .collect();
         let mut r = Renderer {
             ctx,
@@ -1589,9 +1593,10 @@ impl Renderer {
                     if pass == 1 && std::env::var("SRCRENDER_SKYONLY").is_ok() {
                         continue;
                     }
-                    let mut pc = [0u8; 80];
-                    pc[..16].copy_from_slice(bytemuck::bytes_of(&dr.2));
-                    pc[16..].copy_from_slice(bytemuck::bytes_of(&pvp));
+                    let mut pc = [0u8; 96];
+                    pc[..16].copy_from_slice(bytemuck::cast_slice(&dr.2[..4]));
+                    pc[16..80].copy_from_slice(bytemuck::bytes_of(&pvp));
+                    pc[80..96].copy_from_slice(bytemuck::cast_slice(&dr.2[4..]));
                     d.cmd_push_constants(
                         cmd,
                         self.layout,

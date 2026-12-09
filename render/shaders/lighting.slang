@@ -135,7 +135,12 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
     if (d > 0.0) {
         float4 wp = mul(frame.inv_view_proj, float4(ndc, d, 1.0));
         float3 p = wp.xyz / wp.w;
-        float3 albedo = gb_albedo.Load(int3(px, 0)).rgb;
+        float4 ab = gb_albedo.Load(int3(px, 0));
+        float3 albedo = ab.rgb;
+        uint spk = uint(round(ab.a * 255.0));
+        float f0 = 0.08 * float(spk >> 4) / 15.0;
+        float rough = max(float(spk & 15u) / 15.0, 0.08);
+        float3 vdir = -ray;
         float4 nf = gb_normal.Load(int3(px, 0));
         uint flags = uint(nf.w + 0.5);
         if ((flags & 8u) != 0u) {
@@ -159,6 +164,7 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
         } else {
             float3 baked = float3(0.0);
             float3 indirect = float3(0.0);
+            float3 spec = float3(0.0);
             bool estimate = false;
             if ((flags & 16u) != 0u) {
                 baked = lmv.xyz;
@@ -202,6 +208,9 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                         }
                     }
                     direct += l.color * (lf.w * ndl * sh);
+                    if (f0 > 0.0 && sh > 0.0) {
+                        spec += l.color * (lf.w * ndl * sh * spec_ggx(n, vdir, lf.xyz, rough, f0));
+                    }
                 }
                 float sv = sky_visibility(p, n, noise);
                 if ((flags & 24u) == 0u && lmuv.x >= 0.0) {
@@ -318,6 +327,9 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                             continue;
                         }
                         slots += u * ms;
+                        if (f0 > 0.0 && ms > 0.0) {
+                            spec += u * ms * spec_ggx(n, vdir, light_falloff(l, p).xyz, rough, f0);
+                        }
                         if (j < 3u) {
                             dbg[j] = ms;
                         }
@@ -341,7 +353,7 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                     bounce = bs / max(bw, 1e-4) * frame.params.y;
                 }
                 if (mode == 8u) {
-                    color = albedo * (rest + slots + bounce);
+                    color = albedo * (rest + slots + bounce) + spec;
                 } else if (mode == 10u) {
                     color = dbg;
                 } else if (mode == 11u) {
@@ -352,9 +364,9 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
             } else if (mode == 0u) {
                 color = albedo * baked;
             } else if (mode == 1u) {
-                color = albedo * (direct + frame.fog_color.w);
+                color = albedo * (direct + frame.fog_color.w) + spec;
             } else if (mode == 2u) {
-                color = albedo * (direct + indirect);
+                color = albedo * (direct + indirect) + spec;
             } else if (mode == 3u) {
                 color = baked;
             } else if (mode == 4u || mode == 12u) {

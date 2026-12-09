@@ -610,3 +610,19 @@ float3 sky_color(float3 d) {
     }
     return lerp(float3(0.62, 0.70, 0.82), float3(0.22, 0.38, 0.72), sqrt(saturate(d.z * 1.5)));
 }
+
+float spec_ggx(float3 n, float3 v, float3 l, float rough, float f0) {
+    float3 h = normalize(v + l);
+    float ndl = saturate(dot(n, l));
+    float ndv = max(dot(n, v), 1e-4);
+    float ndh = saturate(dot(n, h));
+    float vdh = saturate(dot(v, h));
+    float a = rough * rough;
+    float a2 = a * a;
+    float dd = ndh * ndh * (a2 - 1.0) + 1.0;
+    float dist = a2 / (PI * dd * dd);
+    float k = a * 0.5;
+    float vis = 0.25 / ((ndl * (1.0 - k) + k) * (ndv * (1.0 - k) + k));
+    float fr = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
+    return dist * vis * fr * PI;
+}
