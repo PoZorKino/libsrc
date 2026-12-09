@@ -2,6 +2,76 @@
 
 [[vk::binding(26, 0)]] RaytracingAccelerationStructure acc_l;
 
+struct Hist {
+    float3 pos;
+    uint nrm;
+    float3 hd;
+    float age;
+    float3 hs;
+    float pad;
+};
+
+static const uint RIS_CANDIDATES = 8u;
+
+[[vk::binding(43, 0)]] RWStructuredBuffer<Hist> hist_out;
+[[vk::binding(44, 0)]] StructuredBuffer<Hist> hist_in;
+
+uint pcg(inout uint st) {
+    st = st * 747796405u + 2891336453u;
+    uint w = ((st >> ((st >> 28u) + 4u)) ^ st) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+float rnd(inout uint st) {
+    return float(pcg(st)) * (1.0 / 4294967296.0);
+}
+
+float lum(float3 c) {
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+uint pack_nrm(float3 n) {
+    float2 o = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    if (n.z < 0.0) {
+        o = (1.0 - abs(o.yx)) * select(o >= 0.0, float2(1.0), float2(-1.0));
+    }
+    uint2 q = uint2(saturate(o * 0.5 + 0.5) * 65535.0 + 0.5);
+    return q.x | (q.y << 16u);
+}
+
+float3 unpack_nrm(uint v) {
+    float2 o = float2(float(v & 0xffffu), float(v >> 16u)) / 65535.0 * 2.0 - 1.0;
+    float3 n = float3(o, 1.0 - abs(o.x) - abs(o.y));
+    if (n.z < 0.0) {
+        n.xy = (1.0 - abs(n.yx)) * select(n.xy >= 0.0, float2(1.0), float2(-1.0));
+    }
+    return normalize(n);
+}
+
+float3 rs_irr(Light l, float3 p, float3 n, float3 ng, out float3 ld) {
+    float4 lf = light_falloff(l, p);
+    ld = lf.xyz;
+    if (l.kind == KIND_SUN || lf.w <= 0.0) {
+        return float3(0.0);
+    }
+    float ndl = dot(n, lf.xyz);
+    if (ndl <= 0.0) {
+        return float3(0.0);
+    }
+    float term = smoothstep(0.0, 0.08, dot(ng, lf.xyz));
+    return l.color * (lf.w * ndl * term);
+}
+
+float rs_target(uint li, float3 p, float3 n, float3 ng, float3 v, float3 albedo, float rough, float f0) {
+    float3 ld;
+    float3 e = rs_irr(lights[li], p, n, ng, ld);
+    if (all(e <= 0.0)) {
+        return 0.0;
+    }
+    float s = f0 > 0.0 ? spec_ggx(n, v, ld, rough, f0) : 0.0;
+    return lum(e * (albedo + s));
+}
+
 float ray_vis(Light l, float3 p, float3 ng, float3 ld, float reach) {
     float tmax = reach;
     if (l.kind != KIND_SUN) {
@@ -181,8 +251,12 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
             if ((mode != 0u && mode != 3u && mode < 8u) || mode == 12u) {
                 float noise = ign(float2(id.xy));
                 float3 ng = geo_normal(px, p, size, n);
+                bool ris = frame.extra.z != 0u && tn > 32u;
                 for (uint j = 0u; j < tn; j++) {
                     Light l = lights[tile_lights[j]];
+                    if (ris && l.kind != KIND_SUN) {
+                        continue;
+                    }
                     float4 lf = light_falloff(l, p);
                     if (lf.w <= 0.0) {
                         continue;
@@ -211,6 +285,69 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                     if (f0 > 0.0 && sh > 0.0) {
                         spec += l.color * (lf.w * ndl * sh * spec_ggx(n, vdir, lf.xyz, rough, f0));
                     }
+                }
+                if (ris) {
+                    uint seed = (id.x * 1973u + id.y * 9277u + frame.extra.y * 26699u) | 1u;
+                    pcg(seed);
+                    uint sel = 0xffffffffu;
+                    float wsum = 0.0;
+                    float psel = 0.0;
+                    uint nc = min(tn, RIS_CANDIDATES);
+                    for (uint k = 0u; k < nc; k++) {
+                        uint li = tile_lights[min(uint(rnd(seed) * float(tn)), tn - 1u)];
+                        float ph = rs_target(li, p, n, ng, vdir, albedo, rough, f0);
+                        float w = ph * float(tn);
+                        wsum += w;
+                        if (w > 0.0 && rnd(seed) * wsum < w) {
+                            sel = li;
+                            psel = ph;
+                        }
+                    }
+                    float dcam = length(p - frame.cam_pos.xyz);
+                    float4 pc = mul(frame.prev_view_proj, float4(p, 1.0));
+                    float3 hd = float3(0.0);
+                    float3 hs = float3(0.0);
+                    float age = 0.0;
+                    if (frame.extra.y > 0u && pc.w > 0.0) {
+                        int2 pp = int2((pc.xy / pc.w * 0.5 + 0.5) * frame.screen.xy);
+                        if (all(pp >= 0) && all(pp < int2(size))) {
+                            Hist h0 = hist_in[uint(pp.y) * size.x + uint(pp.x)];
+                            if (h0.age > 0.0 && h0.age < 1e4 && length(h0.pos - p) <= 0.03 * dcam + 2.0 && dot(unpack_nrm(h0.nrm), n) >= 0.9 && all(isfinite(h0.hd)) && all(isfinite(h0.hs))) {
+                                hd = h0.hd;
+                                hs = h0.hs;
+                                age = h0.age;
+                            }
+                        }
+                    }
+                    float3 cd = float3(0.0);
+                    float3 cs = float3(0.0);
+                    if (sel != 0xffffffffu && psel > 0.0) {
+                        float wt = wsum / (float(nc) * psel);
+                        Light l = lights[sel];
+                        float3 ld;
+                        float3 e = rs_irr(l, p, n, ng, ld);
+                        float3 jp = float3(rnd(seed), rnd(seed), rnd(seed)) * 2.0 - 1.0;
+                        float3 tp = l.pos + normalize(jp + 1e-4) * frame.shadow_params.x * rnd(seed);
+                        float vis = ray_vis(l, p, ng, normalize(tp - p), 1e5);
+                        cd = e * (vis * wt);
+                        if (f0 > 0.0) {
+                            cs = e * (vis * wt * spec_ggx(n, vdir, ld, rough, f0));
+                        }
+                    }
+                    float ha = max(1.0 / (age + 1.0), 0.08);
+                    hd = lerp(hd, cd, ha);
+                    hs = lerp(hs, cs, ha);
+                    age = min(age + 1.0, 64.0);
+                    direct += hd;
+                    spec += hs;
+                    Hist o;
+                    o.pos = p;
+                    o.nrm = pack_nrm(n);
+                    o.hd = hd;
+                    o.age = age;
+                    o.hs = hs;
+                    o.pad = 0.0;
+                    hist_out[uint(px.y) * size.x + uint(px.x)] = o;
                 }
                 float sv = sky_visibility(p, n, noise);
                 if ((flags & 24u) == 0u && lmuv.x >= 0.0) {

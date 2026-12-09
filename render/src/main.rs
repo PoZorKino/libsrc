@@ -106,6 +106,7 @@ fn parse_args() -> Result<Args> {
             "--raw" => a.params.raw = true,
             "--aces" => a.params.aces = true,
             "--noshadows" => a.params.shadows = false,
+            "--exact-lights" => a.params.ris = false,
             "--light-size" => a.params.light_size = next(&mut i)?.parse()?,
             "--indirect-scale" => a.params.indirect_scale = next(&mut i)?.parse()?,
             "--move-light" => {

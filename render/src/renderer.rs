@@ -109,6 +109,7 @@ pub struct Params {
     pub sky: f32,
     pub raw: bool,
     pub aces: bool,
+    pub ris: bool,
 }
 
 impl Default for Params {
@@ -128,6 +129,7 @@ impl Default for Params {
             sky: 1.0,
             raw: false,
             aces: false,
+            ris: true,
         }
     }
 }
@@ -264,6 +266,7 @@ pub struct Renderer {
     scene_center: Vec3,
     scene_radius: f32,
     frame_index: u64,
+    res: [Buffer; 2],
     prev_view_proj: Mat4,
     pub last_layer_mats: Vec<Mat4>,
     sky_base: u32,
@@ -402,6 +405,18 @@ fn compute_pipeline(ctx: &Ctx, layout: vk::PipelineLayout, m: vk::ShaderModule, 
             .map_err(|e| e.1)?;
         Ok(p[0])
     }
+}
+
+fn make_res(ctx: &Ctx, w: u32, h: u32) -> Result<[Buffer; 2]> {
+    let size = (w as u64 * h as u64 * 48).max(48);
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+    let a = ctx.buffer(size, usage, MemoryLocation::GpuOnly, "lighthist0")?;
+    let b = ctx.buffer(size, usage, MemoryLocation::GpuOnly, "lighthist1")?;
+    ctx.one_time(|cmd| unsafe {
+        ctx.device.cmd_fill_buffer(cmd, a.buf, 0, vk::WHOLE_SIZE, 0);
+        ctx.device.cmd_fill_buffer(cmd, b.buf, 0, vk::WHOLE_SIZE, 0);
+    })?;
+    Ok([a, b])
 }
 
 fn make_targets(ctx: &Ctx, w: u32, h: u32) -> Result<Targets> {
@@ -718,6 +733,8 @@ impl Renderer {
             T::STORAGE_BUFFER,
             T::STORAGE_IMAGE,
             T::SAMPLED_IMAGE,
+            T::STORAGE_BUFFER,
+            T::STORAGE_BUFFER,
         ];
         let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let (set_layouts, layout, pool, sets0, set1) = unsafe {
@@ -1030,6 +1047,7 @@ impl Renderer {
             .filter(|d| d.flags & crate::world::MAT_WATER == 0)
             .map(|d| (d.first, d.count, [d.tex, d.tex2, d.flags, d.obj, d.surf[0], d.surf[1], d.surf[2], d.surf[3]]))
             .collect();
+        let res = make_res(&ctx, w, h)?;
         let mut r = Renderer {
             ctx,
             set_layouts,
@@ -1103,6 +1121,7 @@ impl Renderer {
             scene_center: (world.mins + world.maxs) * 0.5,
             scene_radius: (world.maxs - world.mins).length() * 0.5,
             frame_index: 0,
+            res,
             prev_view_proj: Mat4::IDENTITY,
             last_layer_mats: vec![],
             sky_base,
@@ -1211,6 +1230,8 @@ impl Renderer {
                 (30, vk::DescriptorType::STORAGE_BUFFER, self.tri_buf.buf),
                 (33, vk::DescriptorType::STORAGE_BUFFER, self.budget_buf.buf),
                 (40, vk::DescriptorType::STORAGE_BUFFER, self.obj_buf.buf),
+                (43, vk::DescriptorType::STORAGE_BUFFER, self.res[parity].buf),
+                (44, vk::DescriptorType::STORAGE_BUFFER, self.res[1 - parity].buf),
             ];
             let bi: Vec<[vk::DescriptorBufferInfo; 1]> = buf_infos
                 .iter()
@@ -1255,6 +1276,10 @@ impl Renderer {
         }
         unsafe { self.ctx.device.device_wait_idle()? };
         let nt = make_targets(&self.ctx, w, h)?;
+        let nr = make_res(&self.ctx, w, h)?;
+        for b in std::mem::replace(&mut self.res, nr) {
+            self.ctx.destroy_buffer(b);
+        }
         let old = std::mem::replace(&mut self.targets, nt);
         for i in [old.albedo, old.normal, old.lmuv, old.depth, old.hdr, old.hdr_copy, old.scatter, old.refl, old.refl_depth] {
             self.ctx.destroy_image(i);
@@ -1487,7 +1512,7 @@ impl Renderer {
             sp4: self.skypaint.map(|s| s.suncolor.extend(s.starfade)).unwrap_or(Vec4::ZERO),
             sky_fog: self.sky_fog.map(|f| Vec4::new(f.1[0], f.1[1], f.1[2], 1.0)).unwrap_or(Vec4::ZERO),
             sky_fog_color: self.sky_fog.map(|f| Vec3::from(f.0).extend(0.0)).unwrap_or(Vec4::ZERO),
-            extra: [self.lights.iter().position(|l| l.kind == LightKind::Sun).map(|i| i as u32).unwrap_or(u32::MAX), 0, 0, 0],
+            extra: [self.lights.iter().position(|l| l.kind == LightKind::Sun).map(|i| i as u32).unwrap_or(u32::MAX), self.frame_index as u32, p.ris as u32, 0],
         };
         self.frame_buf.write(0, &[ubo]);
         self.prev_view_proj = vp;
@@ -1715,6 +1740,7 @@ impl Renderer {
                 d.cmd_dispatch(cmd, (w / 2).max(1).div_ceil(16), (h / 2).max(1).div_ceil(16), 1);
                 ctx.memory_barrier(cmd);
             }
+            ctx.memory_barrier(cmd);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.p_lighting);
             d.cmd_dispatch(cmd, w.div_ceil(16), h.div_ceil(16), 1);
             ctx.memory_barrier(cmd);
@@ -2119,7 +2145,8 @@ impl Renderer {
         ctx.destroy_image(self.lmask);
         ctx.destroy_image(self.lrest);
         ctx.destroy_image(self.skyvis);
-        for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf, self.tri_buf, self.budget_buf, self.obj_buf] {
+        let [r0, r1] = self.res;
+        for b in [self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf, self.tri_buf, self.budget_buf, self.obj_buf, r0, r1] {
             ctx.destroy_buffer(b);
         }
         ctx
