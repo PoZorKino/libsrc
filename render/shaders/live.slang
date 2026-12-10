@@ -561,3 +561,83 @@ void relight(uint3 id : SV_DispatchThreadID) {
     }
     live_out[px] = float4(max(tot, float3(0.0)), 1.0);
 }
+
+[[vk::binding(51, 0)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> lidx_img;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void atlas_filter(uint3 id : SV_DispatchThreadID) {
+    uint idx = id.x + id.y * lpc.stride;
+    if (idx >= lpc.count) {
+        return;
+    }
+    Luxel lx = luxels[idx];
+    int2 px = int2(int(lx.xy & 0xffffu), int(lx.xy >> 16u));
+    bool bnc = lpc.nsph == 1u;
+    int st = int(lpc.tier);
+    uint aw;
+    uint ah;
+    lidx_img.GetDimensions(aw, ah);
+    float sig = max(lx.pad, 1.0) * 1.5 * float(st);
+    float3 sum = float3(0.0);
+    float ws = 0.0;
+    for (int y = -2; y <= 2; y++) {
+        for (int x = -2; x <= 2; x++) {
+            int2 q = px + int2(x, y) * st;
+            if (any(q < int2(0)) || q.x >= int(aw) || q.y >= int(ah)) {
+                continue;
+            }
+            uint j = lidx_img[q];
+            if (j == 0xffffffffu) {
+                continue;
+            }
+            Luxel ln = luxels[j];
+            float nd = dot(ln.n, lx.n);
+            if (nd < 0.9) {
+                continue;
+            }
+            float3 dp = ln.pos - lx.pos;
+            if (abs(dot(dp, lx.n)) > lx.pad * 0.5 + 1.0) {
+                continue;
+            }
+            float w = exp(-dot(dp, dp) / (2.0 * sig * sig)) * pow(nd, 8.0);
+            float3 v = bnc ? bounce_out[q].rgb : lrest_out[q].rgb;
+            sum += v * w;
+            ws += w;
+        }
+    }
+    float4 cur = ldelta_out[px];
+    float3 own = bnc ? bounce_out[px].rgb : lrest_out[px].rgb;
+    ldelta_out[px] = float4(ws > 0.0 ? sum / ws : own, cur.a);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void atlas_copy(uint3 id : SV_DispatchThreadID) {
+    uint idx = id.x + id.y * lpc.stride;
+    if (idx >= lpc.count) {
+        return;
+    }
+    Luxel lx = luxels[idx];
+    int2 px = int2(int(lx.xy & 0xffffu), int(lx.xy >> 16u));
+    float3 f = ldelta_out[px].rgb;
+    if (lpc.nsph == 1u) {
+        float4 b = bounce_out[px];
+        bounce_out[px] = float4(f, b.a);
+    } else {
+        float4 r = lrest_out[px];
+        lrest_out[px] = float4(f, r.a);
+        uint2 st = lstate_out[px];
+        float4 mk = lmask_out[px];
+        float3 tot = f;
+        uint nl = frame.counts.x;
+        for (uint j = 0u; j < 4u; j++) {
+            uint lj = slot_of(st, j);
+            if (lj < nl) {
+                tot += unshadowed(lights[lj], lx.pos, lx.n) * mk[j];
+            }
+        }
+        live_out[px] = float4(max(tot, float3(0.0)), 1.0);
+    }
+    ldelta_out[px] = float4(0.0, 0.0, 0.0, float(lpc.goal));
+}

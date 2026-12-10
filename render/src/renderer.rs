@@ -240,6 +240,9 @@ pub struct Renderer {
     lmask: Image,
     lrest: Image,
     ldelta: Image,
+    lidx: Image,
+    p_filter: vk::Pipeline,
+    p_fcopy: vk::Pipeline,
     relight: bool,
     luxel_xy: Vec<u32>,
     shadow_pos: Vec<Vec3>,
@@ -807,6 +810,7 @@ impl Renderer {
             T::STORAGE_BUFFER,
             T::STORAGE_BUFFER,
             T::STORAGE_IMAGE,
+            T::STORAGE_IMAGE,
         ];
         let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let (set_layouts, layout, pool, sets0, set1) = unsafe {
@@ -957,6 +961,8 @@ impl Renderer {
         let p_skybake = compute_pipeline(&ctx, layout, m_live, c"skybake")?;
         let p_delta = compute_pipeline(&ctx, layout, m_live, c"delta")?;
         let p_relight = compute_pipeline(&ctx, layout, m_live, c"relight")?;
+        let p_filter = compute_pipeline(&ctx, layout, m_live, c"atlas_filter")?;
+        let p_fcopy = compute_pipeline(&ctx, layout, m_live, c"atlas_copy")?;
         unsafe { ctx.device.destroy_shader_module(m_live, None) };
         let occ: Vec<u32> = world
             .draws
@@ -1038,6 +1044,20 @@ impl Renderer {
         let lmask = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "live mask")?;
         let lrest = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "live rest")?;
         let ldelta = ctx.image(&ImageDesc::d2(vk::Format::R32G32B32A32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "live delta")?;
+        let lidx = ctx.image(&ImageDesc::d2(vk::Format::R32_UINT, world.live_size.0, world.live_size.1, lusage), "live index")?;
+        {
+            let (lw, lh) = (world.live_size.0 as usize, world.live_size.1 as usize);
+            let mut map = vec![u32::MAX; lw * lh];
+            for (i, l) in world.luxels.iter().enumerate() {
+                let x = (l.xy & 0xffff) as usize;
+                let y = (l.xy >> 16) as usize;
+                if x < lw && y < lh {
+                    map[y * lw + x] = i as u32;
+                }
+            }
+            ctx.upload_images(&[(&lidx, vec![bytemuck::cast_slice(&map)])])?;
+            ctx.one_time(|cmd| ctx.img_barrier(cmd, &lidx, vk::ImageLayout::READ_ONLY_OPTIMAL, vk::ImageLayout::GENERAL))?;
+        }
         let skyvis = ctx.image(&ImageDesc::d2(vk::Format::R32_SFLOAT, world.live_size.0, world.live_size.1, lusage), "sky vis")?;
         let budget_buf = ctx.buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuOnly, "live budget")?;
         let seeded = luxel_count > 0 && std::env::var("SRCRENDER_LIVE_COLD").is_err();
@@ -1175,6 +1195,9 @@ impl Renderer {
             lmask,
             lrest,
             ldelta,
+            lidx,
+            p_filter,
+            p_fcopy,
             budget_buf,
             live_snap: if seeded { world.lights.iter().map(live_key).collect() } else { Vec::new() },
             skyvis,
@@ -1289,7 +1312,33 @@ impl Renderer {
         let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let sets = [self.sets0[parity], self.set1];
         let passes = LIVE_TARGET + BAKE_BOUNCES;
+        let run = |pipe: vk::Pipeline, pc: &[u32; 32]| {
+            self.ctx.one_time(|cmd| unsafe {
+                let d = &self.ctx.device;
+                self.ctx.memory_barrier(cmd);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &sets, &[]);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+                d.cmd_push_constants(cmd, self.layout, stages, 0, bytemuck::cast_slice(pc));
+                d.cmd_dispatch(cmd, gx, gy, 1);
+            })
+        };
+        let filter = |which: u32| -> Result<()> {
+            for step in [1u32, 2] {
+                let mut pc = [0u32; 32];
+                pc[0] = self.luxel_count;
+                pc[1] = gx * 64;
+                pc[3] = which;
+                pc[5] = step;
+                pc[6] = LIVE_TARGET;
+                run(self.p_filter, &pc)?;
+                run(self.p_fcopy, &pc)?;
+            }
+            Ok(())
+        };
         for k in 0..passes {
+            if k == LIVE_TARGET {
+                filter(0)?;
+            }
             let bounce = k >= LIVE_TARGET;
             let mut pc = [0u32; 32];
             pc[0] = self.luxel_count;
@@ -1312,6 +1361,7 @@ impl Renderer {
                 d.cmd_dispatch(cmd, gx, gy, 1);
             })?;
         }
+        filter(1)?;
         eprintln!("light baked in {:.2}s ({} direct + {} bounce passes)", t.elapsed().as_secs_f32(), LIVE_TARGET, BAKE_BOUNCES);
         Ok(())
     }
@@ -1480,6 +1530,7 @@ impl Renderer {
                 (41, vk::DescriptorType::STORAGE_IMAGE, img(self.skyvis.view, g)),
                 (42, vk::DescriptorType::SAMPLED_IMAGE, img(self.skyvis.view, g)),
                 (50, vk::DescriptorType::STORAGE_IMAGE, img(self.ldelta.view, g)),
+                (51, vk::DescriptorType::STORAGE_IMAGE, img(self.lidx.view, g)),
             ];
             let buf_infos = [
                 (0, vk::DescriptorType::UNIFORM_BUFFER, self.frame_buf.buf),
@@ -2685,7 +2736,7 @@ impl Renderer {
         unsafe {
             let d = &ctx.device;
             let _ = d.device_wait_idle();
-            for p in [self.p_atrous, self.p_composite, self.p_shadow, self.p_shadow_alpha, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap, self.p_skybake, self.p_delta, self.p_relight] {
+            for p in [self.p_atrous, self.p_composite, self.p_shadow, self.p_shadow_alpha, self.p_gbuffer, self.p_inject, self.p_integrate, self.p_lighting, self.p_scatter, self.p_water, self.p_reflect, self.p_live, self.p_tonemap, self.p_skybake, self.p_delta, self.p_relight, self.p_filter, self.p_fcopy] {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
@@ -2718,6 +2769,7 @@ impl Renderer {
         ctx.destroy_image(self.lmask);
         ctx.destroy_image(self.lrest);
         ctx.destroy_image(self.ldelta);
+        ctx.destroy_image(self.lidx);
         ctx.destroy_image(self.skyvis);
         let [r0, r1] = self.res;
         let [d0, d1, d2, d3, d4] = self.den;
