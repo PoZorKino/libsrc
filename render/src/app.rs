@@ -381,7 +381,7 @@ impl App {
             self.cam.pos = p.player.eye();
             let mats = p.object_mats();
             if let Some(r) = self.renderer.as_mut() {
-                r.set_objects(&mats);
+                r.set_objects_vis(&mats, &|a, b| p.sees(a, b));
             }
         }
         if typing {

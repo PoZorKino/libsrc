@@ -254,6 +254,22 @@ fn run_shot(a: &Args) -> Result<()> {
         }
     }
     let mut phys_mats: Option<Vec<glam::Mat4>> = None;
+    if std::env::var("SRCRENDER_PROPTEST").is_ok() {
+        let mut ph = phys::Physics::new(&w);
+        let inp = phys::Input::default();
+        let mut last = ph.object_mats();
+        for sec in 0..20 {
+            let mut moving = 0usize;
+            for _ in 0..60 {
+                ph.step(1.0 / 60.0, &inp);
+                let m = ph.object_mats();
+                moving += m.iter().zip(&last).filter(|(a, b)| (a.w_axis - b.w_axis).truncate().length() > 0.01).count();
+                last = m;
+            }
+            eprintln!("t={}s avg props moving per frame {:.1}", sec + 1, moving as f32 / 60.0);
+        }
+        return Ok(());
+    }
     if std::env::var("SRCRENDER_MOVETEST").is_ok() {
         let mut ph = phys::Physics::new(&w);
         if a.cam.is_some() {

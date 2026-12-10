@@ -243,6 +243,8 @@ pub struct Renderer {
     relight: bool,
     luxel_xy: Vec<u32>,
     shadow_pos: Vec<Vec3>,
+    obj_shadow: Vec<Mat4>,
+    prop_dirty: Vec<usize>,
     shadow_rot: usize,
     bake_base: u64,
     bake_lights: Vec<crate::world::Light>,
@@ -1192,6 +1194,8 @@ impl Renderer {
             p_relight,
             luxel_xy: world.luxels.iter().map(|l| l.xy).collect(),
             shadow_pos: Vec::new(),
+            obj_shadow: Vec::new(),
+            prop_dirty: Vec::new(),
             shadow_rot: 0,
             bake_lights: world.lights.clone(),
             bake_base: {
@@ -1661,7 +1665,21 @@ impl Renderer {
         let nl = self.lights.len().max(1);
         let rot = self.shadow_rot % nl;
         self.shadow_rot = self.shadow_rot.wrapping_add(7);
-        let order: Vec<usize> = (0..self.lights.len()).map(|k| (k + rot) % nl).collect();
+        let mut order: Vec<usize> = Vec::with_capacity(self.lights.len());
+        let mut seen = vec![false; self.lights.len()];
+        for &i in &self.prop_dirty {
+            if i < seen.len() && !seen[i] {
+                seen[i] = true;
+                order.push(i);
+            }
+        }
+        self.prop_dirty.clear();
+        for k in 0..self.lights.len() {
+            let i = (k + rot) % nl;
+            if !seen[i] {
+                order.push(i);
+            }
+        }
         let mut gpu_slots: Vec<Option<GpuLight>> = vec![None; self.lights.len()];
         for &i in &order {
             let l = &self.lights[i];
@@ -2544,27 +2562,60 @@ impl Renderer {
     }
 
     pub fn set_objects(&mut self, mats: &[Mat4]) {
+        self.set_objects_vis(mats, &|_, _| true);
+    }
+
+    pub fn set_objects_vis(&mut self, mats: &[Mat4], vis: &dyn Fn(Vec3, Vec3) -> bool) {
         let n = mats.len().min(self.obj_bounds.len());
+        if self.obj_shadow.len() != self.obj_mats.len() {
+            self.obj_shadow = self.obj_mats.clone();
+        }
         let mut moved: Vec<(Vec3, f32)> = Vec::new();
+        let mut changed = false;
         for i in 0..n {
             if mats[i] != self.obj_mats[i + 1] {
-                let (c, r) = self.obj_bounds[i];
-                moved.push((self.obj_mats[i + 1].transform_point3(c), r));
-                moved.push((mats[i].transform_point3(c), r));
                 self.obj_mats[i + 1] = mats[i];
+                changed = true;
+                let (c, r) = self.obj_bounds[i];
+                let old = self.obj_shadow[i + 1];
+                let drift = [c, c + Vec3::new(r, 0.0, 0.0), c + Vec3::new(0.0, r, 0.0), c + Vec3::new(0.0, 0.0, r)]
+                    .iter()
+                    .map(|q| (old.transform_point3(*q) - mats[i].transform_point3(*q)).length())
+                    .fold(0.0f32, f32::max);
+                if drift > 1.0 {
+                    moved.push((old.transform_point3(c), r));
+                    moved.push((mats[i].transform_point3(c), r));
+                    self.obj_shadow[i + 1] = mats[i];
+                }
             }
+        }
+        if changed {
+            self.obj_buf.write(0, &self.obj_mats);
         }
         if moved.is_empty() {
             return;
         }
-        self.obj_buf.write(0, &self.obj_mats);
         for (li, l) in self.lights.iter().enumerate() {
             if l.kind == LightKind::Sun {
                 continue;
             }
-            if moved.iter().any(|(c, r)| (*c - l.pos).length() < l.range + *r) {
+            let lum = l.color.max_element();
+            let hit = moved.iter().any(|(c, r)| {
+                let d = (*c - l.pos).length();
+                if d >= l.range + *r {
+                    return false;
+                }
+                let dd = (d - *r).max(1.0);
+                let e = lum / (l.atten.x + l.atten.y * dd + l.atten.z * dd * dd).max(1e-4);
+                e > 0.01 && (d < *r * 2.0 || vis(l.pos, *c))
+            });
+            if hit {
                 self.dirty[li] = true;
+                self.prop_dirty.push(li);
             }
+        }
+        if std::env::var("SRCRENDER_DIRTY").is_ok() {
+            eprintln!("props moved {} lights dirty {}", moved.len() / 2, self.dirty.iter().filter(|d| **d).count());
         }
     }
 

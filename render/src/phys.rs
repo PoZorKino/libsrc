@@ -173,6 +173,7 @@ struct ObjState {
     target: f32,
     sign: f32,
     mass: f32,
+    calm: f32,
 }
 
 pub struct Physics {
@@ -225,6 +226,14 @@ impl Physics {
             let dynamic = matches!(o.kind, ObjKind::Prop);
             let rb = if dynamic { RigidBodyBuilder::dynamic().ccd_enabled(true).angular_damping(0.4).linear_damping(0.05) } else { RigidBodyBuilder::kinematic_position_based() };
             let body = pw.insert_body(rb.pose(Pose::from_parts(rv(o.origin), rq(o.rot))).user_data(i as u128 + 1));
+            if dynamic {
+                if let Some(b) = pw.bodies.get_mut(body) {
+                    let a = b.activation_mut();
+                    a.normalized_linear_threshold = 1.0;
+                    a.angular_threshold = 1.0;
+                    a.time_until_sleep = 0.5;
+                }
+            }
             let pieces = o.hulls.iter().filter(|h| h.len() >= 4).count().max(1);
             let mut pts_all = Vec::new();
             for h in &o.hulls {
@@ -238,7 +247,7 @@ impl Physics {
             }
             let center_local = if pts_all.is_empty() { Vec3::ZERO } else { pts_all.iter().fold(Vec3::ZERO, |a, b| a + *b) / pts_all.len() as f32 };
             let init = Mat4::from_rotation_translation(o.rot, o.origin);
-            objs.push(ObjState { body, kind: o.kind, origin: o.origin, rot0: o.rot, init_inv: init.inverse(), center_local, open: 0.0, target: 0.0, sign: 1.0, mass: o.mass });
+            objs.push(ObjState { body, kind: o.kind, origin: o.origin, rot0: o.rot, init_inv: init.inverse(), center_local, open: 0.0, target: 0.0, sign: 1.0, mass: o.mass, calm: 0.0 });
         }
         eprintln!("physics: {} hulls, {} disp tris, {} objects", nh, world.col_tris.len(), objs.len());
         let feet = world.spawn.0 - Vec3::new(0.0, 0.0, VIEW_STAND);
@@ -832,12 +841,16 @@ impl Physics {
                     (rate, Pose::from_parts(rv(o.origin), rq(r)))
                 }
             };
-            if (o.open - o.target).abs() > 1e-4 {
+            let moving = (o.open - o.target).abs() > 1e-4;
+            if moving {
                 let step = rate * TICK;
                 o.open = if o.target > o.open { (o.open + step).min(o.target) } else { (o.open - step).max(o.target) };
             }
-            if let Some(b) = self.pw.bodies.get_mut(o.body) {
-                b.set_next_kinematic_position(pose);
+            if moving || o.calm >= 0.0 {
+                if let Some(b) = self.pw.bodies.get_mut(o.body) {
+                    b.set_next_kinematic_position(pose);
+                }
+                o.calm = if moving { 0.0 } else { -1.0 };
             }
         }
     }
@@ -866,6 +879,29 @@ impl Physics {
         b.set_angvel(rv(av), true);
     }
 
+    fn settle_props(&mut self) {
+        let held = self.held.map(|i| self.objs[i].body);
+        for o in self.objs.iter_mut() {
+            if !matches!(o.kind, ObjKind::Prop) || Some(o.body) == held {
+                continue;
+            }
+            let Some(b) = self.pw.bodies.get_mut(o.body) else { continue };
+            if b.is_sleeping() {
+                o.calm = 0.0;
+                continue;
+            }
+            if gv(b.linvel()).length() < 20.0 && gv(b.angvel()).length() < 0.6 {
+                o.calm += TICK;
+                if o.calm > 1.0 {
+                    b.sleep();
+                    o.calm = 0.0;
+                }
+            } else {
+                o.calm = 0.0;
+            }
+        }
+    }
+
     pub fn step(&mut self, dt: f32, inp: &Input) {
         self.acc = (self.acc + dt).min(TICK * 6.0);
         while self.acc >= TICK {
@@ -874,6 +910,7 @@ impl Physics {
             self.update_doors();
             self.update_held(inp);
             self.pw.step();
+            self.settle_props();
         }
     }
 
@@ -946,6 +983,17 @@ impl Physics {
         let ray = Ray::new(rv(from), rv(d / len));
         let filter = QueryFilter::default().groups(groups(G_PLAYER, G_WORLD | G_OBJ));
         self.pw.query_pipeline_with_filter(filter).cast_ray(&ray, len, true).map(|h| h.1)
+    }
+
+    pub fn sees(&self, from: Vec3, to: Vec3) -> bool {
+        let d = to - from;
+        let len = d.length();
+        if len < 1.0 {
+            return true;
+        }
+        let ray = Ray::new(rv(from), rv(d / len));
+        let filter = QueryFilter::default().groups(groups(G_PLAYER, G_WORLD));
+        self.pw.query_pipeline_with_filter(filter).cast_ray(&ray, len - 8.0, true).is_none()
     }
 
     pub fn holding(&self) -> bool {
