@@ -717,11 +717,8 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                             }
                             float3 u = l.color * (lf.w * ndl);
                             float3 sg = u * spec_light(l, p, n, vdir, lf.xyz, rough, f0);
-                            if (lum(sg) < 0.002) {
-                                continue;
-                            }
                             float vis = smoothstep(0.0, 0.08, dot(ng, lf.xyz));
-                            if (vis > 0.0) {
+                            if (vis > 0.0 && lum(sg) >= 0.002) {
                                 if (l.shadow >= 0 && (frame.counts.w & 2u) != 0u) {
                                     vis *= shadow_hard(l, p + ng * 2.0);
                                 } else {

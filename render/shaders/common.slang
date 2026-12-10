@@ -166,7 +166,7 @@ float4 light_falloff(Light l, float3 p) {
         }
         f *= sd;
         if (sd < l.cone.x) {
-            float mult = saturate((sd - l.cone.y) / max(l.cone.x - l.cone.y, 1e-4));
+            float mult = smoothstep(0.0, 1.0, (sd - l.cone.y) / max(l.cone.x - l.cone.y, 1e-4));
             if (l.exponent != 0.0 && l.exponent != 1.0) {
                 mult = pow(mult, l.exponent);
             }
