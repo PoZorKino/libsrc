@@ -1786,7 +1786,7 @@ impl Renderer {
             counts: [self.lights.len() as u32, p.mode, self.sky_base, flags],
             cascade_splits: Vec4::from(splits),
             fog_color: Vec4::new(0.02, 0.025, 0.03, p.ambient),
-            shadow_params: Vec4::new(p.light_size, p.sun_angle, 1.0, NEAR),
+            shadow_params: Vec4::new(p.light_size, p.sun_angle, if self.relight && p.mode >= 8 { (self.light_buf.size as usize / std::mem::size_of::<GpuLight>() - DELTA_SLOTS) as f32 } else { -1.0 }, NEAR),
             sky_ambient: self.sky_ambient.extend(p.sky),
             fog_height: Vec4::new(self.scene_center.z - self.scene_radius, 0.0, p.fog_ambient, self.sky_mats.len() as f32),
             sky_tex0: match self.sky_faces {
@@ -2093,14 +2093,31 @@ impl Renderer {
                     self.direct_left = LIVE_TARGET + 2;
                 }
                 let _ = lc;
+                {
+                    let cap = self.light_buf.size as usize / std::mem::size_of::<GpuLight>();
+                    let base = cap - DELTA_SLOTS;
+                    let mut tail = vec![gpu_light_plain(&self.lights[0]); DELTA_SLOTS];
+                    for t in tail.iter_mut() {
+                        t.color = [0.0; 3];
+                        t.extra = [0.0; 4];
+                    }
+                    for (k, &(i, _)) in self.live_chg.iter().enumerate() {
+                        let mut g = match self.live_orig.get(i) {
+                            Some(o) => gpu_light_plain(o),
+                            None => {
+                                let mut z = gpu_light_plain(&self.lights[i]);
+                                z.color = [0.0; 3];
+                                z
+                            }
+                        };
+                        g.extra = [i as f32, 1.0, 0.0, 0.0];
+                        tail[k] = g;
+                    }
+                    self.light_buf.write(base * std::mem::size_of::<GpuLight>(), &tail);
+                }
                 if self.direct_left > 0 {
                     let cap = self.light_buf.size as usize / std::mem::size_of::<GpuLight>();
                     let base = cap - DELTA_SLOTS;
-                    let zero = crate::world::Light { color: Vec3::ZERO, ..self.lights[self.live_chg.first().map_or(0, |c| c.0)].clone() };
-                    let olds: Vec<GpuLight> = self.live_chg.iter().map(|&(i, _)| gpu_light_plain(self.live_orig.get(i).unwrap_or(&zero))).collect();
-                    if !olds.is_empty() {
-                        self.light_buf.write(base * std::mem::size_of::<GpuLight>(), &olds);
-                    }
                     let groups = self.luxel_count.div_ceil(64);
                     let gx = groups.min(65535);
                     let gy = groups.div_ceil(gx);

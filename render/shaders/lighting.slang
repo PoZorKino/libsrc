@@ -128,6 +128,37 @@ float ray_vis(Light l, float3 p, float3 ng, float3 ld, float reach) {
     return rq.CommittedStatus() == COMMITTED_NOTHING ? 1.0 : 0.0;
 }
 
+bool light_moved(uint li) {
+    if (frame.shadow_params.z < 0.0) {
+        return false;
+    }
+    uint tb = uint(frame.shadow_params.z);
+    for (uint k = 0u; k < 24u; k++) {
+        Light ol = lights[tb + k];
+        if (ol.extra.y < 0.5) {
+            return false;
+        }
+        if (uint(ol.extra.x + 0.5) == li) {
+            return true;
+        }
+    }
+    return false;
+}
+
+float rt_soft(Light l, float3 p, float3 ng) {
+    float3 d = l.pos - p;
+    float3 dn = normalize(d);
+    float3 t = normalize(cross(dn, abs(dn.z) < 0.9 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0)));
+    float3 b = cross(dn, t);
+    float s = 0.0;
+    for (int i = 0; i < 4; i++) {
+        float2 o = vogel(i, 4, 0.0) * frame.shadow_params.x;
+        float3 tp = l.pos + t * o.x + b * o.y;
+        s += ray_vis(l, p, ng, normalize(tp - p), 1e5);
+    }
+    return s * 0.25;
+}
+
 float contact(Light l, float3 p, float3 ng, float3 ld) {
     if (l.kind == KIND_SUN) {
         return ray_vis(l, p, ng, ld, 96.0);
@@ -556,9 +587,13 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                                 smw = 1.0;
                             }
                         }
+                        bool moved = light_moved(lj);
+                        if (moved) {
+                            smw = 1.0;
+                        }
                         if (smw > 0.0) {
                             float4 lf = light_falloff(l, p);
-                            float sm = shadow_soft(l, p, ng, noise) * smoothstep(0.0, 0.08, dot(ng, lf.xyz));
+                            float sm = (moved ? rt_soft(l, p, ng) : shadow_soft(l, p, ng, noise)) * smoothstep(0.0, 0.08, dot(ng, lf.xyz));
                             if (sm > 0.0) {
                                 sm *= contact(l, p, ng, lf.xyz);
                             }
@@ -582,6 +617,36 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                         }
                     }
                     rest = max((rs - sub) / max(rw, 1e-4), float3(0.0));
+                    if (frame.shadow_params.z >= 0.0) {
+                        uint tb = uint(frame.shadow_params.z);
+                        for (uint k = 0u; k < 24u; k++) {
+                            Light ol = lights[tb + k];
+                            if (ol.extra.y < 0.5) {
+                                break;
+                            }
+                            uint li3 = uint(ol.extra.x + 0.5);
+                            bool in_slot = false;
+                            for (uint j = 0u; j < 4u; j++) {
+                                if (slot_of(st0, j) == li3) {
+                                    in_slot = true;
+                                }
+                            }
+                            if (in_slot || li3 >= nl) {
+                                continue;
+                            }
+                            Light l = lights[li3];
+                            float4 lf = light_falloff(l, p);
+                            float ndl = dot(n, lf.xyz);
+                            if (lf.w <= 0.0 || ndl <= 0.0) {
+                                continue;
+                            }
+                            float sh = smoothstep(0.0, 0.08, dot(ng, lf.xyz));
+                            if (sh > 0.0) {
+                                sh *= rt_soft(l, p, ng);
+                            }
+                            slots += l.color * (lf.w * ndl * sh);
+                        }
+                    }
                     if (f0 > 0.0) {
                         for (uint tj = 0u; tj < tn; tj++) {
                             uint li2 = tile_lights[tj];

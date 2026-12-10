@@ -540,10 +540,6 @@ void relight(uint3 id : SV_DispatchThreadID) {
             continue;
         }
         Light old = lights[lpc.tier + k];
-        float3 uc = unshadowed(cur, p, n);
-        if (lum(uc) > 0.0) {
-            d += uc * light_vis(cur, ro, n, seed);
-        }
         float3 uo = unshadowed(old, p, n);
         if (lum(uo) > 0.0) {
             d -= uo * light_vis(old, ro, n, seed);
