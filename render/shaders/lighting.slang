@@ -215,6 +215,12 @@ groupshared uint tile_max;
 groupshared uint tile_min;
 groupshared uint tile_count;
 groupshared uint tile_lights[1024];
+groupshared uint spec_hist[32];
+groupshared uint spec_bucket[1024];
+groupshared uint spec_list[48];
+groupshared uint spec_n;
+groupshared uint spec_thr;
+groupshared float3 tile_c;
 
 [shader("compute")]
 [numthreads(16, 16, 1)]
@@ -254,6 +260,49 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
     }
     GroupMemoryBarrierWithGroupSync();
     uint tn = min(tile_count, 1024u);
+    if (frame.counts.y >= 8u) {
+        if (li < 32u) {
+            spec_hist[li] = 0u;
+        }
+        if (li == 0u) {
+            spec_n = 0u;
+            uint2 cq = min(wg.xy * 16u + 8u, size - 1u);
+            tile_c = wpos_at(int2(cq), size).xyz;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        for (uint j = li; j < tn; j += 256u) {
+            Light l = lights[tile_lights[j]];
+            float e = l.kind == KIND_SUN ? 1e6 : lum(l.color) * light_falloff(l, tile_c).w;
+            uint b = uint(clamp(log2(max(e, 1e-8)) * 2.0 + 40.0, 0.0, 31.0));
+            spec_bucket[j] = b;
+            InterlockedAdd(spec_hist[b], 1u);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (li == 0u) {
+            uint acc = 0u;
+            uint t = 0u;
+            for (int b = 31; b >= 0; b--) {
+                uint h = spec_hist[b];
+                if (acc + h > 48u) {
+                    t = acc == 0u ? uint(b) : uint(b) + 1u;
+                    break;
+                }
+                acc += h;
+            }
+            spec_thr = t;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        for (uint j = li; j < tn; j += 256u) {
+            if (spec_bucket[j] >= spec_thr) {
+                uint k;
+                InterlockedAdd(spec_n, 1u, k);
+                if (k < 48u) {
+                    spec_list[k] = tile_lights[j];
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     bool gi_on = frame.extra.w != 0u && frame.counts.y == 2u;
     bool tile_has_ris = (frame.extra.z != 0u && tn > 64u && frame.counts.y == 2u) || gi_on;
     if (li == 0u) {
@@ -648,8 +697,9 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                         }
                     }
                     if (f0 > 0.0) {
-                        for (uint tj = 0u; tj < tn; tj++) {
-                            uint li2 = tile_lights[tj];
+                        uint sn = min(spec_n, 48u);
+                        for (uint tj = 0u; tj < sn; tj++) {
+                            uint li2 = spec_list[tj];
                             bool in_slot = false;
                             for (uint j = 0u; j < 4u; j++) {
                                 if (slot_of(st0, j) == li2) {
