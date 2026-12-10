@@ -636,7 +636,7 @@ void main(uint3 id : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 wg : SV
                                 smw = 1.0;
                             }
                         }
-                        bool moved = light_moved(lj);
+                        bool moved = light_moved(lj) || (smw <= 0.0 && l.kind != KIND_SUN && lum(u) > 0.01);
                         if (moved) {
                             smw = 1.0;
                         }
