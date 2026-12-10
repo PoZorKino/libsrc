@@ -239,6 +239,8 @@ pub struct World {
     pub lm_indirect: Option<Vec<f32>>,
     pub live_seed: Vec<f32>,
     pub luxels: Vec<Luxel>,
+    pub luxel_face: Vec<u32>,
+    pub face_info: Vec<[f32; 8]>,
     pub vert_refl: Vec<[f32; 3]>,
     pub lights: Vec<Light>,
     pub sky_ambient: Vec3,
@@ -974,8 +976,11 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
         }
         o
     };
+    let mut luxel_face: Vec<u32> = Vec::new();
+    let mut face_info: Vec<[f32; 8]> = Vec::new();
     for (lf, &(lx, ly, lw, lh, k)) in lux_faces.iter().zip(placed.iter()) {
         let size = lf.lsize / k;
+        let face_start = luxels.len();
         for by in -1..=lh as i32 {
             for bx in -1..=lw as i32 {
                 let cx = bx.clamp(0, lw as i32 - 1) as f32;
@@ -990,6 +995,18 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
                 live_seed[d + 3] = 1.0;
             }
         }
+        let fi = face_info.len() as u32;
+        let mut c = Vec3::ZERO;
+        let mut nn = Vec3::ZERO;
+        for l in &luxels[face_start..] {
+            c += Vec3::from(l.pos);
+            nn += Vec3::from(l.n);
+        }
+        let cnt = (luxels.len() - face_start).max(1) as f32;
+        c /= cnt;
+        let nn = nn.normalize_or(Vec3::Z);
+        face_info.push([c.x, c.y, c.z, 0.0, nn.x, nn.y, nn.z, 0.0]);
+        luxel_face.extend(std::iter::repeat(fi).take(luxels.len() - face_start));
         for v in vertices[lf.vstart..lf.vend].iter_mut() {
             let s = v.lmuv[0] - lf.ox as f32 - 0.5;
             let t = v.lmuv[1] - lf.oy as f32 - 0.5;
@@ -1212,6 +1229,8 @@ pub fn build(bsp: &Bsp, fs: &GameFs, indirect_ref: Option<&Bsp>, live_density: f
         lm_indirect,
         live_seed,
         luxels,
+        luxel_face,
+        face_info,
         vert_refl,
         lights,
         sky_ambient,

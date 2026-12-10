@@ -277,6 +277,7 @@ pub struct Renderer {
     bounce_budget: u32,
     accel: crate::rt::Accel,
     luxel_buf: Buffer,
+    face_bufs: [Buffer; 2],
     luxel_count: u32,
     live: Image,
     p_tonemap: vk::Pipeline,
@@ -811,6 +812,8 @@ impl Renderer {
             T::STORAGE_BUFFER,
             T::STORAGE_IMAGE,
             T::STORAGE_IMAGE,
+            T::STORAGE_BUFFER,
+            T::STORAGE_BUFFER,
         ];
         let all = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
         let (set_layouts, layout, pool, sets0, set1) = unsafe {
@@ -1026,6 +1029,14 @@ impl Renderer {
         };
         let accel = crate::rt::Accel::new(&ctx, &rt_pos, &occ)?;
         let luxel_count = world.luxels.len() as u32;
+        let face_bufs = if world.luxel_face.is_empty() {
+            [ctx.buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER, MemoryLocation::GpuOnly, "luxel face")?, ctx.buffer(32, vk::BufferUsageFlags::STORAGE_BUFFER, MemoryLocation::GpuOnly, "face info")?]
+        } else {
+            [
+                ctx.upload_buffer(bytemuck::cast_slice(&world.luxel_face), vk::BufferUsageFlags::STORAGE_BUFFER, "luxel face")?,
+                ctx.upload_buffer(bytemuck::cast_slice(&world.face_info), vk::BufferUsageFlags::STORAGE_BUFFER, "face info")?,
+            ]
+        };
         let luxel_buf = if world.luxels.is_empty() {
             ctx.buffer(32, vk::BufferUsageFlags::STORAGE_BUFFER, MemoryLocation::GpuOnly, "luxels")?
         } else {
@@ -1241,6 +1252,7 @@ impl Renderer {
             bounce_budget: std::env::var("SRCRENDER_BOUNCE_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(500_000u32).max(1),
             accel,
             luxel_buf,
+            face_bufs,
             luxel_count,
             live,
             p_water,
@@ -1540,6 +1552,8 @@ impl Renderer {
                 (30, vk::DescriptorType::STORAGE_BUFFER, self.tri_buf.buf),
                 (33, vk::DescriptorType::STORAGE_BUFFER, self.budget_buf.buf),
                 (40, vk::DescriptorType::STORAGE_BUFFER, self.obj_buf.buf),
+                (52, vk::DescriptorType::STORAGE_BUFFER, self.face_bufs[0].buf),
+                (53, vk::DescriptorType::STORAGE_BUFFER, self.face_bufs[1].buf),
                 (43, vk::DescriptorType::STORAGE_BUFFER, self.res[parity].buf),
                 (44, vk::DescriptorType::STORAGE_BUFFER, self.res[1 - parity].buf),
                 (45, vk::DescriptorType::STORAGE_BUFFER, self.den[0].buf),
@@ -2773,7 +2787,8 @@ impl Renderer {
         ctx.destroy_image(self.skyvis);
         let [r0, r1] = self.res;
         let [d0, d1, d2, d3, d4] = self.den;
-        for b in [d0, d1, d2, d3, d4, self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf, self.tri_buf, self.budget_buf, self.obj_buf, r0, r1] {
+        let [f0, f1] = self.face_bufs;
+        for b in [f0, f1, d0, d1, d2, d3, d4, self.vbuf, self.ibuf, self.frame_buf, self.light_buf, self.mat_buf, self.luxel_buf, self.tri_buf, self.budget_buf, self.obj_buf, r0, r1] {
             ctx.destroy_buffer(b);
         }
         ctx

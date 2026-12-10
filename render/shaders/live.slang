@@ -38,6 +38,8 @@ struct Tri {
 [[vk::binding(36, 0)]] [[vk::image_format("rgba32f")]] RWTexture2D<float4> lmask_out;
 [[vk::binding(38, 0)]] [[vk::image_format("rgba32f")]] RWTexture2D<float4> lrest_out;
 [[vk::binding(41, 0)]] [[vk::image_format("r32f")]] RWTexture2D<float> skyvis_out;
+[[vk::binding(52, 0)]] StructuredBuffer<uint> luxel_face;
+[[vk::binding(53, 0)]] StructuredBuffer<float4> face_info;
 
 bool visible(float3 o, float3 d, float tmax) {
     RayDesc r;
@@ -158,10 +160,13 @@ void direct(uint3 id : SV_DispatchThreadID) {
     if (cnt == 0u) {
         uint4 bi = uint4(0xffffu);
         float4 bs = float4(0.0);
-        float3 ro0 = snap(lx.pos, n, lx.pos);
+        uint fid = luxel_face[idx];
+        float3 fc = face_info[fid * 2u].xyz;
+        float3 fn = face_info[fid * 2u + 1u].xyz;
+        float3 ro0 = snap(fc, fn, fc);
         for (uint i = 0u; i < min(nl, 0xffffu); i++) {
             Light l = lights[i];
-            float sc = lum(unshadowed(l, lx.pos, n));
+            float sc = lum(unshadowed(l, fc, fn));
             if (sc <= bs.w) {
                 continue;
             }
